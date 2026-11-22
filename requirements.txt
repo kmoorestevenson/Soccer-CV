@@ -1,0 +1,4 @@
+opencv-python
+supervision<0.31  # sv.ByteTrack was removed in 0.31
+ultralytics
+numpy<2
