@@ -17,7 +17,7 @@ import supervision as sv
 from ultralytics import YOLO
 
 SOURCE = sys.argv[1] if len(sys.argv) > 1 else "video-clip-1.mp4"
-TARGET = sys.argv[2] if len(sys.argv) > 2 else "video-clip-2-annotated.mp4"
+TARGET = sys.argv[2] if len(sys.argv) > 2 else "video-clip-3-annotated.mp4"
 
 PERSON_IDS = [1, 2, 3]        # your model's class ids for people (players, referee, ...)
 BALL_IDS = [0]                # your model's class id for the ball
@@ -48,6 +48,11 @@ SLICE_SIZE = 640              # tile width/height in px
 SLICE_OVERLAP = 0.25          # fraction of overlap between neighboring tiles
 SLICE_IMGSZ = 640             # inference size per tile (raise, e.g. 960, to magnify the ball more)
 SLICE_EVERY_N = 3             # only run the sliced search on every Nth frame (it is expensive)
+
+# lines connecting teammates (players with the same jersey)
+TEAM_LINES = True             # turn the teammate lines on/off
+TEAM_LINK_K = 2               # connect each player to their K nearest teammates (None = connect every pair)
+TEAM_LINE_THICKNESS = 2       # line width in px (a thin dark outline is drawn underneath for contrast)
 
 model = YOLO("weights.pt")
 fps = sv.VideoInfo.from_video_path(SOURCE).fps or 25.0
@@ -312,6 +317,72 @@ if "REF" in user_colors or REF_CLASS_IDS:
 else:
     print("Pass 1: learning jersey colors...")
     centers, referee_cluster = fit_referee_clusters(SOURCE)
+# ------------------------------------------------------------ teams (for teammate lines)
+GK_CLASS_IDS = [i for i, n in model.names.items() if "keeper" in str(n).lower()]
+
+
+def lab_to_bgr(lab):
+    return cv2.cvtColor(np.uint8([[np.clip(lab, 0, 255)]]), cv2.COLOR_LAB2BGR)[0, 0].astype(float)
+
+
+def fit_team_centers(path, max_samples=40, stride=30):
+    """Learn two team colors automatically: cluster the jersey colors of people who are
+    not referees or goalkeepers into 2 groups. Returns {"Team A": lab, "Team B": lab} or {}."""
+    samples = []
+    for i, frame in enumerate(sv.get_video_frames_generator(path, stride=stride)):
+        if i >= max_samples:
+            break
+        det = sv.Detections.from_ultralytics(
+            model(frame, imgsz=1280, conf=PERSON_CONF, verbose=False)[0])
+        for box, cid in zip(det.xyxy, det.class_id):
+            cid = int(cid)
+            if cid not in PERSON_IDS or cid in REF_CLASS_IDS or cid in GK_CLASS_IDS:
+                continue
+            c = dominant_bgr(frame, box)
+            if c is None:
+                continue
+            lab = lab_of(c)
+            if "REF" in user_colors and match_user_color(c) == "REF":
+                continue
+            if centers is not None and int(np.argmin(np.linalg.norm(centers - lab, axis=1))) == referee_cluster:
+                continue
+            samples.append(lab)
+    if len(samples) < 4:
+        return {}
+    criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 50, 0.5)
+    _, _, cen = cv2.kmeans(np.array(samples, np.float32), 2, None, criteria, 5, cv2.KMEANS_PP_CENTERS)
+    return {"Team A": cen[0], "Team B": cen[1]}
+
+
+def draw_team_links(frame, pts, color):
+    """Connect teammates: each player to their TEAM_LINK_K nearest teammates (or all pairs)."""
+    if len(pts) < 2:
+        return
+    p = np.array(pts, dtype=float)
+    dist = np.linalg.norm(p[:, None] - p[None], axis=2)
+    if TEAM_LINK_K is None:
+        pairs = {(i, j) for i in range(len(p)) for j in range(i + 1, len(p))}
+    else:
+        pairs = set()
+        for i in range(len(p)):
+            for j in np.argsort(dist[i])[1:TEAM_LINK_K + 1]:
+                pairs.add((min(i, int(j)), max(i, int(j))))
+    col = tuple(int(c) for c in color)
+    for i, j in pairs:   # dark underlay first so the line shows on any background
+        cv2.line(frame, pts[i], pts[j], (20, 20, 20), TEAM_LINE_THICKNESS + 2, cv2.LINE_AA)
+    for i, j in pairs:
+        cv2.line(frame, pts[i], pts[j], col, TEAM_LINE_THICKNESS, cv2.LINE_AA)
+
+
+if "Team A" in user_colors and "Team B" in user_colors:
+    team_labs = {"Team A": user_colors["Team A"], "Team B": user_colors["Team B"]}
+elif TEAM_LINES:
+    print("Learning team colors...")
+    team_labs = fit_team_centers(SOURCE)
+else:
+    team_labs = {}
+team_bgr = {name: lab_to_bgr(lab) for name, lab in team_labs.items()}
+team_votes = defaultdict(lambda: deque(maxlen=ROLE_VOTES))   # tracker_id -> recent team names
 print("Annotating video...")
 
 
@@ -427,6 +498,7 @@ def callback(frame, idx):
     near = {}                     # no one is "near": uncomment the line above to re-enable
     nearby_count = 0
     ref_feet = []                 # feet positions of referees seen this frame
+    team_members = defaultdict(list)   # team name -> feet positions of its players this frame
     ball_visible = len(ball) > 0
     ball_xy = (int((ball.xyxy[0, 0] + ball.xyxy[0, 2]) / 2),
                int((ball.xyxy[0, 1] + ball.xyxy[0, 3]) / 2)) if ball_visible else None
@@ -450,6 +522,12 @@ def callback(frame, idx):
             role = matched
         else:
             role = str(model.names.get(class_id, "player"))
+
+        # team for the teammate lines (referees and goalkeepers are left out)
+        if team_labs and not is_ref and class_id not in GK_CLASS_IDS:
+            lab = lab_of(bgr)
+            team_votes[tid].append(min(team_labs, key=lambda k: np.linalg.norm(team_labs[k] - lab)))
+            team_members[Counter(team_votes[tid]).most_common(1)[0][0]].append(feet_of(box))
 
         pos = center_bottom(box)
         if history[tid]:
@@ -482,6 +560,11 @@ def callback(frame, idx):
             thickness = 4 if is_ref else (1 if ball_visible else 2)
         frame = sv.EllipseAnnotator(color=as_sv_color(draw_bgr), thickness=thickness).annotate(frame, det)
         # frame = draw_label(frame, det, text, draw_bgr, sv.Position.BOTTOM_CENTER)  # player label (commented out)
+
+    # ---- lines between teammates (same team / jersey color)
+    if TEAM_LINES:
+        for team, pts in team_members.items():
+            draw_team_links(frame, pts, team_bgr[team])
 
     # ---- ball: drawn in its own color too
     if len(ball) > 0:
