@@ -152,7 +152,7 @@ def analyze_clip(model, role_classifier, path, fallback_anchor, progress=None):
 def main():
     p = argparse.ArgumentParser(description="Measure the cues around the whistle in each labeled clip.")
     p.add_argument("clips_dir")
-    p.add_argument("--weights", default="yolo11m.pt")
+    p.add_argument("--weights", default=cfg.WEIGHTS)
     p.add_argument("--labels", default=None, help="labels file (default: <clips_dir>/labels.csv)")
     p.add_argument("--out", default=None, help="output table (default: <clips_dir>/cues.csv)")
     p.add_argument("--fast", action="store_true", help="skip the slow tiled ball search")

@@ -114,7 +114,7 @@ pip install ultralytics supervision opencv-python numpy scipy scikit-learn
 - `scikit-learn` is only needed for `train_baseline.py`.
 - `label_clips.py` needs a screen and regular `opencv-python` (not `opencv-python-headless`).
 - All `.py` files must stay in the same folder. Settings live in `config.py`.
-- A YOLO weights file for soccer. The default is `yolo11m.pt`; use `--weights` for your own trained model.
+- A YOLO weights file for soccer. The default is the bundled `weights.pt` at the repo root; use `--weights` for a different model.
 
 ---
 
@@ -127,8 +127,8 @@ python main.py match.mp4 match_annotated.mp4 --detect-whistles --keep-audio
 # Just list the whistles and stoppages (no video written)
 python main.py match.mp4 --stoppages-only
 
-# Same, with your own weights and a ball-detection report
-python main.py match.mp4 out.mp4 --weights weights.pt --detect-whistles --ball-report report/
+# Same, with a different model and a ball-detection report
+python main.py match.mp4 out.mp4 --weights path/to/other.pt --detect-whistles --ball-report report/
 
 # Whistle timestamps only (audio only, no video analysis)
 python whistle_timestamps.py match.mp4 --csv whistles.csv --srt whistles.srt
@@ -141,7 +141,7 @@ At startup, `main.py` asks (in a terminal) for the referee and team jersey color
 | Option | Meaning |
 |---|---|
 | `source`, `target` | Input video and annotated output video |
-| `--weights` | YOLO weights file (default `yolo11m.pt`) |
+| `--weights` | YOLO weights file (default: repo-root `weights.pt`) |
 | `--detect-whistles` | Find whistles in the audio, categorize each stoppage, show a banner on the video |
 | `--whistle-csv` | Where to save the stoppages (default `stoppages.csv`) |
 | `--stoppages-only` | Report whistles and stoppages only; no output video. Implies `--detect-whistles` |

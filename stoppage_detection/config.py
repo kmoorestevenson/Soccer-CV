@@ -1,8 +1,10 @@
 """
 Settings you may want to tune. Every other module reads them from here.
 """
+from pathlib import Path
 
 # ------------------------------------------------------------------ the model
+WEIGHTS = str(Path(__file__).resolve().parent.parent / "weights.pt")  # bundled fine-tune at the repo root
 PERSON_IDS = [1, 2, 3]        # your model's class ids for people (players, goalkeeper, referee, ...)
 BALL_IDS = [0]                # your model's class id for the ball
 DETECT_IMGSZ = 1280           # inference size for the full frame (your weights were trained at 640)
