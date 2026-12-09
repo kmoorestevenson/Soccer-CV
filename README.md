@@ -1,18 +1,311 @@
-# Soccer Detection Project
+# Soccer Active Play
 
-Requires Python 3.11.
+Loads a match video, detects/tracks players, referee and ball, and highlights **Active Play** players:
+anyone within an adjustable radius (default **5 yards**) of the ball. Built for fixed-position, panning
+halfline cameras (VEO / HUDL).
 
-## Setup
+## Usage
 
 ```bash
-python3.11 -m venv .venv
-source .venv/bin/activate
-python -m pip install -r requirements.txt
+# 1. detect + track once (slow part). Weights can be a native .pt (needs `pip install -U ultralytics`)
+#    or an .onnx export. Class names (ball/goalkeeper/player/referee) are read from the model itself.
+python -m soccer_active_play analyze match.mp4 --weights weights.pt --ball-tiles -o match.analysis.json.gz
+#    optionally force CPU with --device cpu; use --device 0 only when CUDA is available
+#    optional: export once for CPU/onnxruntime use, then pass the .onnx instead
+python -m soccer_active_play export weights.pt --imgsz 1280
+#    tune: --imgsz 640|960|1280 (model trained at 640), --ball-conf 0.10, --player-conf 0.35
+#    no weights yet (clean footage / testing only):  --detector color
+
+# 2. render at any radius (fast - no re-detection)
+python -m soccer_active_play render match.mp4 match.analysis.json.gz --radius 5  -o active_5yd.mp4 --csv active_5yd.csv
+python -m soccer_active_play render match.mp4 match.analysis.json.gz --radius 10 -o active_10yd.mp4
+
+# add --timeline to draw a playback progress bar along the bottom of the rendered video
+# (analyze/render always show a console progress bar with fps + ETA)
+
+# 3. interactive viewer with a radius slider (needs a display): space=pause, r=restart, q=quit
+python -m soccer_active_play preview match.mp4 match.analysis.json.gz
+
+# or all at once
+python -m soccer_active_play run match.mp4 --weights weights.pt --radius 5
 ```
 
-## Run
+Requires: Python 3, opencv-python, numpy, scipy; ultralytics (for .pt) or onnxruntime (for .onnx); ffmpeg optional (H.264 output).
 
-With the virtual environment activated:
+## How it handles the panning camera
+
+| Problem | Approach (file) |
+|---|---|
+| Whole image moves as the camera pans/zooms | Background optical flow (people masked) -> similarity transform per frame (`camera.py`) |
+| Tracks must survive the pan | Track predictions are warped by that transform before matching (`tracking.py`) |
+| Trails must stick to the grass | Trails stored in frame-0 pitch coordinates, re-projected each frame (`pipeline.py`) |
+| "5 yards" changes with depth/zoom | Pixel->yard scale calibrated every frame from player heights (`ground.py`) |
+| Ball is tiny / briefly lost | `--ball-tiles` native-res pass; ball tracker coasts up to 20 frames; centre-of-frame prior (the camera follows the ball) (`tracking.py`) |
+| Active list flickering at the radius edge | Hysteresis: leave at radius x 1.15, minimum 4 active frames (`active_play.py`) |
+
+## Active Play definition
+
+Distance = ground-plane distance (yards) between the player's **feet** (bottom-centre of box) and the ball.
+Referees are excluded unless `--include-referee`. The ball may be a coasting prediction for up to
+`max_ball_gap` (15) frames; beyond that nobody is active and the HUD says "no ball".
+
+## Known limits (read before trusting numbers)
+
+* **Player height assumption** (`--player-height-m`, default 1.78). This sets the yard scale. Youth teams need a
+  smaller value (U12 ~1.45) or 5 "yards" will be too small.
+* **`--hfov`** (default 70 deg) only affects the depth axis scale; set it to your camera's output FOV if known.
+* **Airborne ball**: the ball's pixel position is treated as on the ground, so a high ball reads as farther away.
+* Calibration is a flat-pitch pinhole approximation. Accuracy on the synthetic test: median 0.5 yd error with
+  clean detections. A line-based pitch homography would be the next step for tighter numbers.
+* With a model that has referee/goalkeeper classes (the supplied `weights.pt`), roles come from the detector (voted per
+  track, so one-frame label flicker is ignored) and jersey colour is only used to split outfield players into two teams.
+  Without them (`--detector color`) the referee is guessed from colour, which is unreliable.
+* The `color` detector is a test baseline, not for real matches.
+
+## Verification (synthetic 450-frame halfline-pan clip with exact ground truth)
+
+`tools/make_synthetic.py` renders a pinhole camera panning ~35 deg after the ball; `tools/check_synthetic.py`
+scores the result; `tools/oracle_run.py` feeds noisy ground-truth boxes (stand-in for a good detector).
+
+| | colour baseline | noisy-GT detector |
+|---|---|---|
+| Pan estimate vs true yaw (correlation) | 0.996 | 0.996 |
+| Ball on track | 93% of frames | 100% |
+| Distance error, median / p90 | 0.8 / 4.7 yd | 0.5 / 1.4 yd |
+| Active-set precision / recall @ 5 yd | 0.94 / 0.97 | 0.96 / 0.95 |
+| Track IDs per player (1 = ideal) | 2.7 | 1.3 |
+| Team split purity | 95% | 95% |
+| Goalkeeper / referee roles | n/a | 100% (with 15% GK label flicker) |
+
+These are synthetic results: they show the geometry and logic work, **not** how a detector performs on real
+VEO/HUDL footage. Next step is running a real model on a real clip.
+
+## Bundled model (`weights.pt`)
+
+Ultralytics **YOLO26m**, fine-tuned for soccer: classes `0 ball, 1 goalkeeper, 2 player, 3 referee`, trained at imgsz 640
+with ultralytics 8.4.55 (AGPL-3.0). It is an end-to-end (NMS-free) model, so ONNX exports have output `[1, 300, 6]`;
+both that and the classic `[1, 4+nc, N]` layout are handled. Goalkeepers count as players for Active Play.
+The detector code paths were tested here with stand-in model outputs only (the real model needs torch, which was not
+available) - run it on a real clip and check ball recall first; that is where tuning (`--imgsz`, `--ball-tiles`,
+`--ball-conf`) will matter.
+
+# Soccer Stoppage Detection
+
+Detects the stoppages a referee whistles in a soccer match (fouls, injuries, ball out of play, period end, and so on).
+
+**How it works in one sentence:** the audio is scanned for referee whistles; each whistle marks a stoppage, and the video from just before and after it (players on the ground, contact between opposing players, where the ball went) is used to guess *what kind* of stoppage it was.
+
+The project has two parts:
+
+1. **The analyzer** (`main.py`): runs on a match video, detects players, referee and ball, finds whistles, and classifies each stoppage with a transparent rule-based guess. It can write an annotated video and a CSV.
+2. **The learning toolkit** (`label_clips.py` -> `extract_cues.py` -> `train_baseline.py`): lets you label real clips, turn them into a table of numbers, and check fairly whether a trained model beats the current rules.
+
+> The categories are a **rule-based guess**, not a model trained on real matches. Every answer comes with its evidence so you can judge it, and the CSV has a blank `manual_category` column for corrections.
+
+---
+
+## Requirements
+
+```
+pip install ultralytics supervision opencv-python numpy scipy scikit-learn
+```
+
+- **ffmpeg** on your `PATH` (needed for whistle detection and for restoring audio).
+- `scikit-learn` is only needed for `train_baseline.py`.
+- `label_clips.py` needs a screen and regular `opencv-python` (not `opencv-python-headless`).
+- All `.py` files must stay in the same folder. Settings live in `config.py`.
+- A YOLO weights file for soccer. The default is `yolo11m.pt`; use `--weights` for your own trained model.
+
+---
+
+## Quick start
+
 ```bash
-python main.py
+# Annotated video with whistles and categorized stoppages, original audio kept
+python main.py match.mp4 match_annotated.mp4 --detect-whistles --keep-audio
+
+# Just list the whistles and stoppages (no video written)
+python main.py match.mp4 --stoppages-only
+
+# Same, with your own weights and a ball-detection report
+python main.py match.mp4 out.mp4 --weights weights.pt --detect-whistles --ball-report report/
+
+# Whistle timestamps only (audio only, no video analysis)
+python whistle_timestamps.py match.mp4 --csv whistles.csv --srt whistles.srt
 ```
+
+At startup, `main.py` asks (in a terminal) for the referee and team jersey colors. Press Enter to skip any of them; the colors are then learned automatically.
+
+### `main.py` options
+
+| Option | Meaning |
+|---|---|
+| `source`, `target` | Input video and annotated output video |
+| `--weights` | YOLO weights file (default `yolo11m.pt`) |
+| `--detect-whistles` | Find whistles in the audio, categorize each stoppage, show a banner on the video |
+| `--whistle-csv` | Where to save the stoppages (default `stoppages.csv`) |
+| `--stoppages-only` | Report whistles and stoppages only; no output video. Implies `--detect-whistles` |
+| `--keep-audio` | Copy the original audio into the output (it is silent otherwise) |
+| `--ball-report DIR` | Save ball coverage numbers, gap tables and frames worth labeling |
+
+---
+
+## How the analyzer works
+
+```
+audio  ->  whistle_timestamps  ->  whistles (start, end, pitch, loudness)
+                                         |
+video  ->  YOLO people + ball  ->  ByteTrack ids  ->  ball search + gap bridging
+       ->  roles / teams       ->  per-frame cues  ->  stoppage classification
+                                                  ->  banner on video + stoppages.csv
+```
+
+### 1. Whistle detection (`whistle_timestamps.py`)
+Extracts the audio with ffmpeg and looks for loud, narrow-band energy at 2000-4500 Hz. A frame counts as a whistle only if it is:
+
+- **tonal**: one strong peak well above the rest of the band (crowd noise is broadband),
+- **loud**: well above the clip's background level,
+- **pure**: most of the band's energy sits at one line (speech is a ladder of harmonics),
+- **not low-heavy**: speech is dominated by low frequencies.
+
+Nearby whistle frames are merged (bridging the trill of a pea whistle), and events that are too short or whose pitch wanders are dropped. Thresholds are tunable from the command line (`--prom-db`, `--loud-db`, `--min-purity`, ...).
+
+### 2. Detection and tracking (`pipeline.py`)
+For each frame, one YOLO pass finds people and ball candidates. People are tracked with ByteTrack. The pipeline also records the per-frame cues used for classification: players lying on the ground, opposing players in contact, whether the referee is on screen, and the ball position.
+
+### 3. Finding the ball (`ball_finder.py`, `ball_track.py`)
+The ball is small and scores low, so there are layers of fallbacks:
+
+1. Pick the candidate closest to the last known position (or the most confident one after a big jump).
+2. If none, re-run the model on an upscaled crop around the last position.
+3. If still none, every Nth frame, run the model on overlapping tiles of the whole frame.
+
+`BallTrack` then carries the ball through short gaps with a constant-velocity-plus-friction guess (drawn as a dashed marker, **never counted as a detection**), and notes whether the ball was heading out of the frame when it vanished. `SuspectSaver` stores frames worth labeling (long misses, low-confidence detections on a player's feet).
+
+### 4. Roles and teams (`roles.py`, `colors.py`)
+Identifies the referee (your assigned jersey color, the model's "referee" class, or automatic color clustering) and learns two team colors. Teams are used only to tell whether *opposing* players are in contact.
+
+### 5. Stoppage classification (`stoppage.py`, `stoppage_tracker.py`)
+Each whistle is classified once enough video after it has been seen. Rules are checked in this order, and the first match wins:
+
+| Category | Triggered by |
+|---|---|
+| **Period end** | 3 or more whistles in quick succession (a triple blast) |
+| **Foul or injury (player down)** | A player lying on the ground (box wider than tall) around the whistle |
+| **Foul (contact)** | Opposing players overlapping just before the whistle |
+| **Ball out of play (likely)** | Ball seen heading out of the frame and gone, or not visible before the whistle |
+| **No-contact stoppage (offside or other)** | None of the above |
+| **Unknown** | No video around the whistle |
+
+Each result has a confidence (`low` / `medium` / `high`) and a plain-language evidence string.
+
+**Known limits:**
+- Offside cannot be confirmed: it needs pitch lines, which are not detected.
+- "Ball out of play" is only trusted when the ball is normally detected in the video (at least 25% of frames).
+- Ball-exit detection assumes a **fixed camera**. On a panning broadcast view, the ball may leave the frame because the camera moved.
+- `PIXELS_PER_METER` is a rough constant; speeds and distances are only approximate unless you calibrate it.
+- A video with no audio track, or with ffmpeg missing, skips whistle detection (with a message).
+
+---
+
+## Outputs
+
+- **Annotated video**: players in their jersey colors, referee highlighted, ball highlighted (dashed marker when predicted), and a red `WHISTLE #n - STOPPAGE` banner with the category.
+- **`stoppages.csv`**: one row per whistle: time, duration, pitch, loudness, `category`, `confidence`, `evidence`, `referee_on_screen_pct`, and an empty `manual_category` column.
+- **Ball report** (with `--ball-report DIR`): `ball_frames.csv`, `ball_gaps.csv`, `ball_windows.csv`, `ball_summary.txt`, plus raw frames and `saved_frames.csv` for labeling.
+
+---
+
+## Training a model from your own labeled clips
+
+The rules are a starting point. To find out whether a learned model does better, use this workflow.
+
+### Step 1: Label clips
+Put clips in a folder, **one sub-folder per match** (e.g. `clips/match_a/foul_1.mp4`). Then:
+
+```bash
+python label_clips.py clips/
+```
+
+Each clip loops; press a key to label it. Labels are saved to `clips/labels.csv` on every key press, so you can quit and resume.
+
+| Key | Label | | Key | Action |
+|---|---|---|---|---|
+| 1 | foul | | u | undo |
+| 2 | offside | | s | skip |
+| 3 | injury_no_foul | | space | pause / resume |
+| 4 | period_end | | `[` `]` | slower / faster |
+| 5 | other_stoppage | | r | restart clip |
+| 6 | not_a_stoppage | | q | save and quit |
+
+Decide your labeling rules once and keep them (for example, whether handball counts as a foul). The label set is in `config.py`. Note that `config.py` mentions an `export_clips.py` for cutting clips around whistles; it is not part of this set of files.
+
+### Step 2: Extract cues
+
+```bash
+python extract_cues.py clips/ --weights weights.pt
+```
+
+Runs the detector on every labeled clip, finds the whistle in its audio, and writes `clips/cues.csv` with one row per clip. Useful options: `--fast` (skip the slow tiled ball search), `--fallback-anchor SECONDS` (measure clips with no detectable whistle around a fixed time), `--redo` (recompute finished clips). The run can be stopped and restarted; clips already in the table are skipped.
+
+The features (`cue_features.py`) are measured relative to the moment the whistle starts and cover:
+
+- players on the ground and in contact,
+- the ball (seen, exited the frame, speed, how far it moved afterward),
+- whether play freezes after the whistle (player speed before vs. after),
+- the referee (on screen, distance to the ball),
+- the whistle itself (duration, pitch, loudness, burst size).
+
+Where the whistle sits in the clip, and the clip's length or resolution, are deliberately **not** used, since they describe how the clip was cut rather than what happened.
+
+### Step 3: Train and evaluate a baseline
+
+```bash
+python train_baseline.py clips/cues.csv                      # foul vs. offside
+python train_baseline.py clips/cues.csv --positive offside   # the other way round
+```
+
+Compares four approaches on identical splits: always guessing the most common label, the current rules, logistic regression, and boosted trees. Whole matches are held out together (leave-one-match-out, or 5 grouped folds with many matches), and the 95% interval resamples whole matches, so it is wide when there are few matches. That is the honest answer. Results go to `clips/baseline/`:
+
+- `results.csv`: balanced accuracy, F1, AUC and interval per model,
+- `folds.csv`: the split of every clip (give the **same** folds to any later model so it is judged on the same held-out matches),
+- `predictions.csv`: out-of-fold probabilities per clip.
+
+---
+
+## File reference
+
+| File | Purpose |
+|---|---|
+| `main.py` | Command-line entry point for the analyzer |
+| `pipeline.py` | Per-frame work: detect, track, draw, collect cues |
+| `ball_finder.py` | Ball search: full frame, crop, tiled fallback |
+| `ball_track.py` | Gap bridging, exit-from-frame check, coverage report, suspect-frame saver |
+| `roles.py` | Referee / goalkeeper / team identification |
+| `colors.py` | Jersey color sampling, naming and the startup color prompt |
+| `drawing.py` | Highlights and labels drawn on the video |
+| `metrics.py` | Speed and distance helpers (metres, rough scale) |
+| `whistle_timestamps.py` | Audio extraction and whistle detection (also runs standalone) |
+| `stoppage_tracker.py` | Ties whistles to frames, classifies them, draws the banner, writes the CSV |
+| `stoppage.py` | The rule-based stoppage classifier |
+| `audio_mux.py` | Copies the original audio back into the annotated video |
+| `label_clips.py` | Key-press clip labeling tool |
+| `extract_cues.py` | Turns labeled clips into a feature table |
+| `cue_features.py` | The feature definitions (one row per whistle) |
+| `train_baseline.py` | Match-grouped evaluation of simple models vs. the rules |
+| `config.py` | All tunable settings |
+
+---
+
+## Configuration (`config.py`)
+
+Things you will most likely need to change:
+
+- `PERSON_IDS`, `BALL_IDS`: class ids in **your** model (defaults: people `[1, 2, 3]`, ball `[0]`).
+- `DETECT_IMGSZ`: full-frame inference size (default 1280).
+- `PERSON_CONF`, `BALL_CONF`: detection thresholds (the ball one is deliberately low).
+- `PIXELS_PER_METER`: calibrate for real speed and distance units.
+- `ENABLE_ROI_SEARCH`, `ENABLE_SLICED_SEARCH`, `SLICE_EVERY_N`: trade accuracy against speed in ball search.
+- `LABELS`: the clip labeling scheme.
+
+Classification thresholds (look-back/look-ahead windows, fallen-player ratio, burst size, etc.) are at the top of `stoppage.py`; ball-bridging limits are at the top of `ball_track.py`.

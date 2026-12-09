@@ -113,7 +113,7 @@ def main():
             analyzer.process_frame(frame, idx)
     else:
         print("Annotating video...")
-        sv.process_video(source_path=args.source, target_path=args.target, show_progress=True, callback=analyzer.process_frame)
+        sv.process_video(source_path=args.source, target_path=args.target, callback=analyzer.process_frame)
 
     print_ball_results(analyzer, args.ball_report, fps)
     if stoppages is not None:

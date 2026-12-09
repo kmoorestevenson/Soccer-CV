@@ -35,6 +35,7 @@ class MatchAnalyzer:
         self.ball_color = None
         self.ball_track = None                # ball_track.BallTrack, created on the first frame (needs the size)
         self.frames_seen = 0
+        self.last_cues = {}                   # extra numbers about the latest frame (see _draw_people), for extract_cues.py
 
     # ---------------------------------------------------------------- one frame
     def process_frame(self, frame, idx):
@@ -50,7 +51,7 @@ class MatchAnalyzer:
         frame = frame.copy()
         ball_xy = (int((ball.xyxy[0, 0] + ball.xyxy[0, 2]) / 2),
                    int((ball.xyxy[0, 1] + ball.xyxy[0, 3]) / 2)) if len(ball) > 0 else None
-        frame, team_boxes, fallen_boxes, ref_in_frame = self._draw_people(frame, people, ball, ball_xy)
+        frame, team_boxes, fallen_boxes, ref_in_frame, self.last_cues = self._draw_people(frame, people, ball, ball_xy)
         frame = self._draw_ball(frame, ball, ball_state)
 
         if self.stoppages is not None:
@@ -89,6 +90,7 @@ class MatchAnalyzer:
         near = {}                     # no one is "near": uncomment the line above to re-enable
         nearby_count = 0
         team_boxes, fallen_boxes, ref_in_frame = [], [], False
+        player_speeds, ref_feet, n_players = [], [], 0      # extra numbers for extract_cues.py
         ball_visible = len(ball) > 0
 
         for i, (box, tid, conf) in enumerate(zip(people.xyxy, people.tracker_id, people.confidence)):
@@ -109,6 +111,12 @@ class MatchAnalyzer:
             if self.history[tid]:
                 self.distance[tid] += float(np.linalg.norm(pos - self.history[tid][-1]))
             self.history[tid].append(pos)
+            if is_ref:
+                ref_feet.append(drawing.feet_of(box))
+            else:
+                n_players += 1
+                if len(self.history[tid]) >= 2:
+                    player_speeds.append(metrics.speed_kmh(self.history[tid], self.fps))
 
             is_near = i in near and (cfg.INCLUDE_REFEREE_NEAR or not is_ref)
             if is_near:
@@ -135,7 +143,9 @@ class MatchAnalyzer:
                 thickness = 4 if is_ref else (1 if ball_visible else 2)
             frame = sv.EllipseAnnotator(color=drawing.as_sv_color(draw_bgr), thickness=thickness).annotate(frame, det)
             # frame = drawing.draw_label(frame, det, text, draw_bgr, sv.Position.BOTTOM_CENTER)  # player label (off)
-        return frame, team_boxes, fallen_boxes, ref_in_frame
+        extras = {"n_players": n_players, "ref_in_frame": ref_in_frame, "ref_feet": ref_feet,
+                  "mean_speed_kmh": float(np.mean(player_speeds)) if player_speeds else None}
+        return frame, team_boxes, fallen_boxes, ref_in_frame, extras
 
     def _draw_ball(self, frame, ball, ball_state):
         """The detected ball in its own color with a constant highlight; a predicted ball as a dashed marker."""
