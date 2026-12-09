@@ -238,12 +238,12 @@ Each clip loops; press a key to label it. Labels are saved to `clips/labels.csv`
 | 5 | other_stoppage | | r | restart clip |
 | 6 | not_a_stoppage | | q | save and quit |
 
-Decide your labeling rules once and keep them (for example, whether handball counts as a foul). The label set is in `config.py`. Note that `config.py` mentions an `export_clips.py` for cutting clips around whistles; it is not part of this set of files.
+Decide your labeling rules once and keep them (for example, whether handball counts as a foul). The label set is in `config.py`.
 
 ### Step 2: Extract cues
 
 ```bash
-python extract_cues.py clips/ --weights weights.pt
+python extract_cues.py clips/
 ```
 
 Runs the detector on every labeled clip, finds the whistle in its audio, and writes `clips/cues.csv` with one row per clip. Useful options: `--fast` (skip the slow tiled ball search), `--fallback-anchor SECONDS` (measure clips with no detectable whistle around a fixed time), `--redo` (recompute finished clips). The run can be stopped and restarted; clips already in the table are skipped.
