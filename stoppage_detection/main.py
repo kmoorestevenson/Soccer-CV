@@ -3,7 +3,6 @@ Soccer video analysis: detect players, goalkeepers, the referee and the ball, hi
 video, and (optionally) mark and categorize the stoppages the referee whistles.
 
 Usage: python main.py match.mp4 match_annotated.mp4
-       python main.py match.mp4 out.mp4 --weights weights.pt
        python main.py match.mp4 out.mp4 --detect-whistles --keep-audio   # mark and categorize stoppages
        python main.py match.mp4 --stoppages-only                         # just list whistles + stoppages, no video
        python main.py match.mp4 out.mp4 --ball-report report/            # how well the ball is found
@@ -19,6 +18,7 @@ from ultralytics import YOLO
 import audio_mux
 import ball_finder
 import ball_track
+import config as cfg
 import pipeline
 import roles
 import stoppage_tracker
@@ -28,8 +28,8 @@ def parse_args():
     ap = argparse.ArgumentParser(description="Soccer detection + metrics, with referee whistle stoppages.")
     ap.add_argument("source", nargs="?", default="match.mp4")
     ap.add_argument("target", nargs="?", default="match_annotated.mp4")
-    ap.add_argument("--weights", default="yolo11m.pt",
-                    help="YOLO weights file (e.g. your own trained weights.pt)")
+    ap.add_argument("--weights", default=cfg.WEIGHTS,
+                    help="YOLO weights file (default: weights.pt at the repo root)")
     ap.add_argument("--detect-whistles", action="store_true",
                     help="find the referee's whistles in the audio; each one marks a stoppage, which is "
                          "categorized (foul, ball out of play, period end, ...) and shown on the video")
