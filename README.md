@@ -9,11 +9,13 @@ halfline cameras (VEO / HUDL).
 ```bash
 # 1. detect + track once (slow part). Weights can be a native .pt (needs `pip install -U ultralytics`)
 #    or an .onnx export. Class names (ball/goalkeeper/player/referee) are read from the model itself.
-python -m soccer_active_play analyze match.mp4 --weights weights.pt --ball-tiles -o match.analysis.json.gz
+python -m soccer_active_play analyze match.mp4 --weights weights.pt -o match.analysis.json.gz
 #    optionally force CPU with --device cpu; use --device 0 only when CUDA is available
 #    optional: export once for CPU/onnxruntime use, then pass the .onnx instead
 python -m soccer_active_play export weights.pt --imgsz 1280
-#    tune: --imgsz 640|960|1280 (model trained at 640), --ball-conf 0.10, --player-conf 0.35
+#    tune: --imgsz 640|960|1280 (model trained at 640), --ball-conf 0.10, --player-conf 0.35,
+#          --ball-fallback-imgsz 640 (second ball-only pass when the first finds none; 0 = off),
+#          --ball-tiles (extra native-res tile pass; slow, added little on real VEO footage)
 #    no weights yet (clean footage / testing only):  --detector color
 
 # 2. render at any radius (fast - no re-detection)
@@ -40,14 +42,16 @@ Requires: Python 3, opencv-python, numpy, scipy; ultralytics (for .pt) or onnxru
 | Tracks must survive the pan | Track predictions are warped by that transform before matching (`tracking.py`) |
 | Trails must stick to the grass | Trails stored in frame-0 pitch coordinates, re-projected each frame (`pipeline.py`) |
 | "5 yards" changes with depth/zoom | Pixel->yard scale calibrated every frame from player heights (`ground.py`) |
-| Ball is tiny / briefly lost | `--ball-tiles` native-res pass; ball tracker coasts up to 20 frames; centre-of-frame prior (the camera follows the ball) (`tracking.py`) |
+| Ball is tiny, or huge in zoomed-in shots | Second ball-only pass at 640 when the 1280 pass finds none (optional `--ball-tiles`) (`detectors.py`) |
+| False balls (shorts logos, line markings) | Ball boxes on a player's upper 65% or with plain grass in the middle are dropped (`detectors.py`) |
+| Ball briefly lost / one-off false detections | Ball track needs 3 matching detections (or one >= 0.6 conf) before it is trusted; coasts up to 8 frames; a newly confirmed ball replaces a coasting one; centre-of-frame prior (`tracking.py`) |
 | Active list flickering at the radius edge | Hysteresis: leave at radius x 1.15, minimum 4 active frames (`active_play.py`) |
 
 ## Active Play definition
 
 Distance = ground-plane distance (yards) between the player's **feet** (bottom-centre of box) and the ball.
 Referees are excluded unless `--include-referee`. The ball may be a coasting prediction for up to
-`max_ball_gap` (15) frames; beyond that nobody is active and the HUD says "no ball".
+`max_ball_gap` (8) frames; beyond that nobody is active and the HUD says "no ball".
 
 ## Known limits (read before trusting numbers)
 
@@ -85,9 +89,9 @@ VEO/HUDL footage. Next step is running a real model on a real clip.
 Ultralytics **YOLO26m**, fine-tuned for soccer: classes `0 ball, 1 goalkeeper, 2 player, 3 referee`, trained at imgsz 640
 with ultralytics 8.4.55 (AGPL-3.0). It is an end-to-end (NMS-free) model, so ONNX exports have output `[1, 300, 6]`;
 both that and the classic `[1, 4+nc, N]` layout are handled. Goalkeepers count as players for Active Play.
-The detector code paths were tested here with stand-in model outputs only (the real model needs torch, which was not
-available) - run it on a real clip and check ball recall first; that is where tuning (`--imgsz`, `--ball-tiles`,
-`--ball-conf`) will matter.
+First real-clip test (62 s VEO follow-cam clip, first 30 s): the model finds the ball in only about a third of the
+frames where it is visible, and misses it in zoomed-in shots at `--imgsz 1280` (the 640 fallback pass catches many of
+those). White boots are still a common false ball. Fine-tuning on labelled VEO frames is the real fix for recall.
 
 # Soccer Stoppage Detection
 

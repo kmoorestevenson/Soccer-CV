@@ -203,45 +203,99 @@ class RoleClassifier:
 
 
 class BallTracker:
-    """Single-ball tracker. Gates on a camera-compensated prediction, coasts through short occlusions.
+    """Single-ball tracker with track confirmation. Gates on a camera-compensated prediction and coasts briefly.
 
-    Candidate choice when no track exists favours detections near the horizontal centre: a VEO/HUDL-style
-    operator/auto-pan keeps the ball roughly centred, which rejects most false positives in the stands.
+    A lone detection never becomes "the ball" on its own: it starts a tentative hypothesis that has to be
+    re-detected `confirm_hits` times (within the gate, with at most `max_tentative_gap` misses in between) before
+    it is reported. Only a very confident detection (>= `strong_conf`) is trusted immediately. This stops one false
+    positive (a shorts logo, a sock, a speck on the turf) from dragging the ball away and then blocking the real
+    ball for the whole coasting period.
+
+    While the confirmed ball is coasting (not detected), a hypothesis elsewhere that gets confirmed, or a strong
+    detection, replaces it straight away instead of waiting for the coast to expire.
+
+    When choosing between competing hypotheses, detections near the horizontal centre are favoured: a VEO/HUDL-style
+    operator/auto-pan keeps the ball roughly centred.
     """
 
-    def __init__(self, max_missed=20, base_gate=60.0):
+    def __init__(self, max_missed=8, base_gate=60.0, confirm_hits=3, max_tentative_gap=3, strong_conf=0.6):
         self.pos, self.vel, self.missed = None, np.zeros(2), 0
         self.max_missed, self.base_gate = max_missed, base_gate
+        self.confirm_hits, self.max_tentative_gap, self.strong_conf = confirm_hits, max_tentative_gap, strong_conf
+        self.tentative = []  # dicts: pos, vel, hits, missed, score
+
+    def _gate(self, vel, missed):
+        return self.base_gate + 3 * np.linalg.norm(vel) + 15 * missed
+
+    def _confirm(self, pos, vel):
+        self.pos, self.vel, self.missed = np.asarray(pos, float).copy(), np.asarray(vel, float).copy(), 0
+        self.tentative = []
 
     def update(self, cands, M, W):
-        pred = None
+        pts = np.array([[(d.box[0] + d.box[2]) / 2, (d.box[1] + d.box[3]) / 2] for d in cands]).reshape(-1, 2)
+        sc = np.array([d.score for d in cands], float)
+        used = np.zeros(len(pts), bool)
+
+        # 1. confirmed ball: match the best detection inside the gate
         if self.pos is not None:
             self.pos = apply(M, self.pos)[0]
             pred = self.pos + self.vel
-        chosen = None
-        if cands:
-            pts = np.array([[(d.box[0] + d.box[2]) / 2, (d.box[1] + d.box[3]) / 2] for d in cands])
-            sc = np.array([d.score for d in cands])
-            if self.pos is None:
-                chosen = pts[int(np.argmax(sc * (1 - 0.3 * np.abs(pts[:, 0] - W / 2) / (W / 2))))]
-            else:
-                gate = min(self.base_gate + 3 * np.linalg.norm(self.vel) + 15 * self.missed, 0.35 * W)
+            matched = False
+            if len(pts):
+                gate = min(self._gate(self.vel, self.missed), 0.35 * W)
                 dist = np.linalg.norm(pts - pred, axis=1)
                 cost = np.where(dist <= gate, dist / gate - 0.7 * sc, 1e9)
-                if cost.min() < 1e8:
-                    chosen = pts[int(np.argmin(cost))]
-        if chosen is not None:
-            if self.pos is not None:
-                step = (chosen - self.pos) / (self.missed + 1)
-                self.vel = 0.5 * self.vel + 0.5 * step
-            self.pos, self.missed = chosen.copy(), 0
-        elif self.pos is not None:
-            self.missed += 1
-            if self.missed > self.max_missed:
-                self.pos, self.vel[:] = None, 0
-                return None
-            self.vel = self.vel * 0.9
-            self.pos = pred
-        else:
+                j = int(np.argmin(cost))
+                if cost[j] < 1e8:
+                    step = (pts[j] - self.pos) / (self.missed + 1)
+                    self.vel = 0.5 * self.vel + 0.5 * step
+                    self.pos, self.missed, matched = pts[j].copy(), 0, True
+                    used[j] = True
+            if not matched:
+                self.missed += 1
+                self.vel = self.vel * 0.9
+                self.pos = pred
+                if self.missed > self.max_missed:
+                    self.pos, self.vel, self.missed = None, np.zeros(2), 0
+
+        # 2. tentative hypotheses: warp, match leftover detections, age out
+        for t in self.tentative:
+            t["pos"] = apply(M, t["pos"])[0]
+            t["pred"] = t["pos"] + t["vel"]
+            t["hit"] = False
+        for t in sorted(self.tentative, key=lambda t: -t["hits"]):
+            free = np.flatnonzero(~used)
+            if not len(free):
+                break
+            gate = min(self._gate(t["vel"], t["missed"]), 0.35 * W)
+            dist = np.linalg.norm(pts[free] - t["pred"], axis=1)
+            k = int(np.argmin(dist))
+            if dist[k] <= gate:
+                j = free[k]
+                step = (pts[j] - t["pos"]) / (t["missed"] + 1)
+                t["vel"] = 0.5 * t["vel"] + 0.5 * step
+                t["pos"], t["missed"], t["hit"] = pts[j].copy(), 0, True
+                t["hits"] += 1
+                t["score"] = max(t["score"], float(sc[j]))
+                used[j] = True
+        for t in self.tentative:
+            if not t["hit"]:
+                t["missed"] += 1
+                t["pos"] = t["pred"]
+                t["vel"] = t["vel"] * 0.9
+        self.tentative = [t for t in self.tentative if t["missed"] <= self.max_tentative_gap]
+        for j in np.flatnonzero(~used):
+            self.tentative.append({"pos": pts[j].copy(), "vel": np.zeros(2), "hits": 1, "missed": 0,
+                                   "score": float(sc[j]), "hit": True})
+
+        # 3. promote a hypothesis when there is no ball, or the ball is only being predicted
+        if self.pos is None or self.missed > 0:
+            ready = [t for t in self.tentative if t["hit"] and (t["hits"] >= self.confirm_hits or t["score"] >= self.strong_conf)]
+            if ready:
+                centre = lambda t: 1 - 0.3 * abs(t["pos"][0] - W / 2) / (W / 2)
+                best = max(ready, key=lambda t: (t["hits"] + t["score"]) * centre(t))
+                self._confirm(best["pos"], best["vel"])
+
+        if self.pos is None:
             return None
         return {"x": float(self.pos[0]), "y": float(self.pos[1]), "missed": self.missed}

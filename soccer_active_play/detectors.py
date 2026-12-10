@@ -66,6 +66,60 @@ def suppress_duplicate_people(dets: list[Det], iou=0.7) -> list[Det]:
     return [d for d in dets if d.label == BALL or id(d) in kept]
 
 
+BODY_UPPER_FRAC, BODY_MIN_H = 0.65, 20
+
+
+def on_body_mask(ball_boxes, person_boxes, upper_frac=BODY_UPPER_FRAC, min_h=BODY_MIN_H):
+    """True for each ball box whose centre lies on the upper part of a person (head, shirt, shorts).
+
+    Shorts logos and numbers are a common false 'ball'. A ball at a player's feet sits in the bottom third of
+    the person box, so it is kept. Tiny far-away boxes (< min_h px) are ignored: their boxes are too coarse.
+    """
+    bb = np.asarray(ball_boxes, float).reshape(-1, 4)
+    pb = np.asarray(person_boxes, float).reshape(-1, 4)
+    pb = pb[(pb[:, 3] - pb[:, 1]) >= min_h]
+    if not len(bb) or not len(pb):
+        return np.zeros(len(bb), bool)
+    cx, cy = (bb[:, 0] + bb[:, 2]) / 2, (bb[:, 1] + bb[:, 3]) / 2
+    inside = ((cx[:, None] >= pb[None, :, 0]) & (cx[:, None] <= pb[None, :, 2]) & (cy[:, None] >= pb[None, :, 1])
+              & (cy[:, None] <= (pb[:, 1] + upper_frac * (pb[:, 3] - pb[:, 1]))[None, :]))
+    return inside.any(1)
+
+
+def grass_centre_mask(frame, ball_boxes, min_fill=0.15):
+    """True for each ball box whose centre is (almost) all grass.
+
+    Painted pitch markings (e.g. a stretch of the centre-circle arc) are a common false 'ball': the line runs
+    along the edge of the box and its middle is plain turf. A real ball fills the middle of its box, even when it
+    is only ~8 px wide. The fill is measured inside an ellipse of 60% of the box radius.
+    """
+    bb = np.asarray(ball_boxes, float).reshape(-1, 4)
+    H, W = frame.shape[:2]
+    out = np.zeros(len(bb), bool)
+    for i, (x1, y1, x2, y2) in enumerate(bb):
+        x1, y1 = max(int(round(x1)), 0), max(int(round(y1)), 0)
+        x2, y2 = min(int(round(x2)), W), min(int(round(y2)), H)
+        if x2 - x1 < 3 or y2 - y1 < 3:
+            continue
+        hsv = cv2.cvtColor(frame[y1:y2, x1:x2], cv2.COLOR_BGR2HSV)
+        h, w = hsv.shape[:2]
+        yy, xx = np.mgrid[:h, :w]
+        disk = ((xx - (w - 1) / 2) / (w / 2)) ** 2 + ((yy - (h - 1) / 2) / (h / 2)) ** 2 <= 0.36
+        grass = (hsv[..., 0] > 30) & (hsv[..., 0] < 90) & (hsv[..., 1] > 40)
+        out[i] = (~grass & disk).sum() < min_fill * max(disk.sum(), 1)
+    return out
+
+
+def drop_balls_on_bodies(dets: list[Det]) -> list[Det]:
+    """Det-list version of on_body_mask."""
+    balls = [d for d in dets if d.label == BALL]
+    if not balls:
+        return dets
+    bad = on_body_mask([d.box for d in balls], [d.box for d in dets if d.label in PERSON_LABELS])
+    drop = {id(d) for d, b in zip(balls, bad) if b}
+    return [d for d in dets if id(d) not in drop]
+
+
 def _tile_origins(w, h, S, overlap=0.25):
     step = max(int(S * (1 - overlap)), 1)
     xs = sorted({min(x, max(w - S, 0)) for x in range(0, max(w - S, 0) + step, step)})
@@ -86,19 +140,21 @@ class _Base:
             keep = cv2.dnn.NMSBoxes(xywh, [float(s) for s in scores], self.conf[label], 0.5)
             for i in np.array(keep).reshape(-1):
                 dets.append(Det(np.asarray(boxes[i], float), float(scores[i]), label))
-        return suppress_duplicate_people(dets)
+        return drop_balls_on_bodies(suppress_duplicate_people(dets))
 
 
 class UltralyticsDetector(_Base):
     """Native .pt via ultralytics. Class map comes from the model's own names (ball/goalkeeper/player/referee).
 
-    ball_tiles: if the full-frame pass found no ball, re-run on native-resolution tiles (tile = training size)
-    and keep only balls. The ball is a few pixels wide in wide-angle VEO/HUDL footage and often vanishes when the
-    frame is downscaled to the network size.
+    ball_fallback_imgsz: if the main pass found no ball, re-run the full frame at this (smaller) size and keep only
+    balls (0 = off). On zoomed-in shots the ball is much bigger than in the wide-angle training images and the
+    1280 pass misses it, while a 640 pass finds it; it is also far cheaper than tiling.
+    ball_tiles: if both passes found no ball, re-run on native-resolution tiles (tile = training size) and keep
+    only balls. Slow (~8 extra passes per frame); on real VEO footage it added little over the 1280 pass.
     """
 
     def __init__(self, weights, imgsz=1280, conf=None, class_map=None, ball_tiles=False, tile_size=640,
-                 device=None, half=False):
+                 device=None, half=False, ball_fallback_imgsz=640):
         try:
             from ultralytics import YOLO
         except ImportError as e:
@@ -109,6 +165,7 @@ class UltralyticsDetector(_Base):
         self.has_referee = REFEREE in self.class_map.values()
         self.conf = dict(DEFAULT_CONF, **(conf or {}))
         self.imgsz, self.ball_tiles, self.tile_size = imgsz, ball_tiles, tile_size
+        self.ball_fallback_imgsz = ball_fallback_imgsz
         self.device, self.half = device, half
 
     def _run(self, img, imgsz, only_ball=False):
@@ -128,6 +185,23 @@ class UltralyticsDetector(_Base):
 
     def detect(self, frame):
         per = self._run(frame, self.imgsz)
+        people = [per[lb][0] for lb in PERSON_LABELS if lb in per]
+        people = np.concatenate(people) if people else np.zeros((0, 4))
+
+        def off_body(found):  # drop balls on a player's upper body or on plain grass (pitch markings)
+            if BALL in found:
+                keep = ~on_body_mask(found[BALL][0], people) & ~grass_centre_mask(frame, found[BALL][0])
+                if keep.any():
+                    found[BALL] = (found[BALL][0][keep], found[BALL][1][keep])
+                else:
+                    del found[BALL]
+            return found
+
+        off_body(per)
+        if self.ball_fallback_imgsz and self.ball_fallback_imgsz != self.imgsz and BALL not in per:
+            fb = off_body(self._run(frame, self.ball_fallback_imgsz, only_ball=True))
+            if BALL in fb:
+                per[BALL] = fb[BALL]
         if self.ball_tiles and BALL not in per:
             h, w = frame.shape[:2]
             S = self.tile_size
@@ -136,8 +210,10 @@ class UltralyticsDetector(_Base):
                 for x0, y0 in _tile_origins(w, h, S):
                     t = self._run(frame[y0:y0 + S, x0:x0 + S], S, only_ball=True)
                     if BALL in t:
-                        bs.append(t[BALL][0] + [x0, y0, x0, y0])
-                        ss.append(t[BALL][1])
+                        b = t[BALL][0] + [x0, y0, x0, y0]
+                        keep = ~on_body_mask(b, people) & ~grass_centre_mask(frame, b)
+                        bs.append(b[keep])
+                        ss.append(t[BALL][1][keep])
                 if bs:
                     per[BALL] = (np.concatenate(bs), np.concatenate(ss))
         return self._finish(per)
@@ -149,7 +225,7 @@ class YoloOnnxDetector(_Base):
        end-to-end  [1, N, 6]     (x1, y1, x2, y2, score, class)   -> YOLO26 / `end2end` exports, already NMS-free
     Class map is read from the ONNX metadata ('names') when present."""
 
-    def __init__(self, weights, class_map=None, imgsz=None, conf=None, ball_tiles=False):
+    def __init__(self, weights, class_map=None, imgsz=None, conf=None, ball_tiles=False, ball_fallback_imgsz=640):
         import onnxruntime as ort
 
         self.sess = ort.InferenceSession(weights, providers=ort.get_available_providers())
@@ -167,6 +243,7 @@ class YoloOnnxDetector(_Base):
         self.has_referee = REFEREE in class_map.values()
         self.conf = dict(DEFAULT_CONF, **(conf or {}))
         self.ball_tiles = ball_tiles
+        self.ball_fallback_imgsz = ball_fallback_imgsz
 
     def _decode(self, out, r, left, top):
         """Raw model output (with batch dim) -> {label: (boxes xyxy in source-image px, scores)}."""
@@ -195,9 +272,12 @@ class YoloOnnxDetector(_Base):
                     res.setdefault(label, []).append((np.stack([x1, y1, x2, y2], 1), s[m]))
         return res
 
-    def _infer(self, img):
+    def _infer(self, img, eff_size=None):
+        """eff_size < model input size: shrink the image as if the model ran at eff_size (padded canvas)."""
         h, w = img.shape[:2]
         r = min(self.size / h, self.size / w)
+        if eff_size:
+            r = min(r, eff_size / max(h, w))
         nh, nw = int(round(h * r)), int(round(w * r))
         top, left = (self.size - nh) // 2, (self.size - nw) // 2
         canvas = np.full((self.size, self.size, 3), 114, np.uint8)
@@ -214,22 +294,42 @@ class YoloOnnxDetector(_Base):
     def detect(self, frame):
         h, w = frame.shape[:2]
         raw = self._infer(frame)
+        people = [b for lb in PERSON_LABELS for b, _ in raw.get(lb, [])]
+        people = np.concatenate(people) if people else np.zeros((0, 4))
+
+        def off_body(found):  # drop balls on a player's upper body or on plain grass (pitch markings)
+            parts = [(b[k], s[k]) for b, s in found.get(BALL, [])
+                     for k in [~on_body_mask(b, people) & ~grass_centre_mask(frame, b)] if k.any()]
+            if parts:
+                found[BALL] = parts
+            else:
+                found.pop(BALL, None)
+            return found
+
+        off_body(raw)
+        fb = self.ball_fallback_imgsz
+        if fb and fb < self.size and BALL not in raw:
+            t = off_body(self._infer(frame, fb))
+            if BALL in t:
+                raw[BALL] = t[BALL]
         if self.ball_tiles and BALL not in raw and (w > self.size or h > self.size):
             S = self.size
             for x0, y0 in _tile_origins(w, h, S):
                 t = self._infer(frame[y0:y0 + S, x0:x0 + S])
                 if BALL in t:
                     self._merge(raw, {BALL: t[BALL]}, (x0, y0))
+            off_body(raw)
         per = {lb: (np.concatenate([p[0] for p in parts]), np.concatenate([p[1] for p in parts]))
                for lb, parts in raw.items()}
         return self._finish(per)
 
 
-def make_detector(weights, class_map=None, imgsz=None, conf=None, ball_tiles=False, device=None):
+def make_detector(weights, class_map=None, imgsz=None, conf=None, ball_tiles=False, device=None, ball_fallback_imgsz=640):
     """Pick the backend from the file extension."""
     if str(weights).lower().endswith(".onnx"):
-        return YoloOnnxDetector(weights, class_map, imgsz, conf, ball_tiles)
-    return UltralyticsDetector(weights, imgsz or 1280, conf, class_map, ball_tiles, device=device)
+        return YoloOnnxDetector(weights, class_map, imgsz, conf, ball_tiles, ball_fallback_imgsz)
+    return UltralyticsDetector(weights, imgsz or 1280, conf, class_map, ball_tiles, device=device,
+                               ball_fallback_imgsz=ball_fallback_imgsz)
 
 
 class ColorBlobDetector(_Base):
