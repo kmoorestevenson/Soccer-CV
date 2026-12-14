@@ -21,7 +21,7 @@ bundled YOLO model (`weights.pt`) to find players, goalkeepers, referees and the
 weights.pt              YOLO26m soccer fine-tune (Git LFS): 0 ball, 1 goalkeeper, 2 player, 3 referee
 requirements.txt        dependencies for both tools
 soccer_active_play/     Active Play package  (python -m soccer_active_play ...)
-tools/                  synthetic test clip generator and scorer for Active Play
+tools/                  synthetic test clip generator and scorer for Active Play; extract_frames.py (training images)
 stoppage_detection/     Stoppage scripts      (run from inside this folder)
 ```
 
@@ -43,6 +43,20 @@ pip install -r requirements.txt
 Ultralytics **YOLO26m**, fine-tuned for soccer: classes `0 ball, 1 goalkeeper, 2 player, 3 referee`, trained at imgsz 640
 with ultralytics 8.4.55 (AGPL-3.0). It is an end-to-end (NMS-free) model, so ONNX exports have output `[1, 300, 6]`;
 both that and the classic `[1, 4+nc, N]` layout are handled by Active Play.
+
+### Making training images from your own clips
+
+`tools/extract_frames.py` samples frames from match clips (default every 0.5 s, near-identical frames skipped) into a
+YOLO dataset with `data.yaml`. The last 20% of each clip goes to `val`, so near-duplicate neighbours never straddle the
+split. `--prelabel weights.pt` also writes the current model's boxes as YOLO labels, to import into a labeling tool
+(CVAT, Label Studio, Roboflow) and correct rather than draw from scratch. They are guesses: the ball is often missed and
+some players come out as referees.
+
+```bash
+python tools/extract_frames.py clip-2.mp4 clip-3.mp4 clip-5.mp4 --out frames/ --prelabel weights.pt
+# correct the boxes, export YOLO format again, then:
+yolo detect train model=weights.pt data=frames/data.yaml imgsz=1280
+```
 
 ---
 
