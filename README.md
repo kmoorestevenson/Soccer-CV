@@ -21,7 +21,7 @@ bundled YOLO model (`weights.pt`) to find players, goalkeepers, referees and the
 weights.pt              YOLO26m soccer fine-tune (Git LFS): 0 ball, 1 goalkeeper, 2 player, 3 referee
 requirements.txt        dependencies for both tools
 soccer_active_play/     Active Play package  (python -m soccer_active_play ...)
-tools/                  synthetic test clip generator and scorer for Active Play
+tools/                  synthetic test clip generator and scorer for Active Play; test_from_link.py (test models on a VEO link)
 stoppage_detection/     Stoppage scripts      (run from inside this folder)
 ```
 
@@ -140,6 +140,21 @@ First real-clip test (62 s VEO follow-cam clip, first 30 s): the model finds the
 frames where it is visible, and misses it in zoomed-in shots at `--imgsz 1280` (the 640 fallback pass catches many of
 those). White boots are still a common false ball. The yard scale along the depth axis is off at the default `--hfov 70`
 (about 42 fits that VEO view) and drifts with zoom. Fine-tuning on labelled VEO frames is the real fix for recall.
+
+### Testing a model on a VEO link
+
+`tools/test_from_link.py` downloads a stretch of a match from a VEO link (or any video link, or a local file), runs
+Active Play with one or more weights files, renders the highlighted video for each and prints a comparison table
+(ball found %, players, referees and goalkeepers per frame, speed). Use a match that has no frames in the training
+data, so the numbers show how the model does on new footage.
+
+```bash
+pip install -U yt-dlp          # fetches VEO match pages; ffmpeg must be on PATH
+python tools/test_from_link.py https://app.veo.co/matches/<match-id>/ --start 25:40 --duration 60 \
+    --weights weights.pt new_weights.pt
+# private match: add --cookies-from-browser chrome  (while signed in to VEO in Chrome)
+# results: link_tests/<match-id>/summary.csv plus <weights>.active.mp4 per model
+```
 
 ---
 
