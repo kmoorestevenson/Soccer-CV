@@ -21,7 +21,7 @@ bundled YOLO model (`weights.pt`) to find players, goalkeepers, referees and the
 weights.pt              YOLO26m soccer fine-tune (Git LFS): 0 ball, 1 goalkeeper, 2 player, 3 referee
 requirements.txt        dependencies for both tools
 soccer_active_play/     Active Play package  (python -m soccer_active_play ...)
-tools/                  synthetic test clip generator and scorer for Active Play; test_from_link.py (test models on a VEO link)
+tools/                  synthetic test clip generator and scorer for Active Play; test_from_link.py + fetch_clip.py (test models on a Hudl/VEO link)
 stoppage_detection/     Stoppage scripts      (run from inside this folder)
 ```
 
@@ -141,20 +141,24 @@ frames where it is visible, and misses it in zoomed-in shots at `--imgsz 1280` (
 those). White boots are still a common false ball. The yard scale along the depth axis is off at the default `--hfov 70`
 (about 42 fits that VEO view) and drifts with zoom. Fine-tuning on labelled VEO frames is the real fix for recall.
 
-### Testing a model on a VEO link
+### Testing a model on a Hudl or VEO link
 
-`tools/test_from_link.py` downloads a stretch of a match from a VEO link (or any video link, or a local file), runs
-Active Play with one or more weights files, renders the highlighted video for each and prints a comparison table
-(ball found %, players, referees and goalkeepers per frame, speed). Use a match that has no frames in the training
-data, so the numbers show how the model does on new footage.
+`tools/test_from_link.py` takes the shared link you get to watch a game (Hudl or VEO, no account needed), downloads
+only the stretch you ask for, runs Active Play with one or more weights files, renders the highlighted video for each
+and prints a comparison table (ball found %, players, referees and goalkeepers per frame, speed). Use a game that has
+no frames in the training data, so the numbers show how the model does on new footage.
 
 ```bash
-pip install -U yt-dlp          # fetches VEO match pages; ffmpeg must be on PATH
-python tools/test_from_link.py https://app.veo.co/matches/<match-id>/ --start 25:40 --duration 60 \
+python tools/test_from_link.py "https://fan.hudl.com/...schedule?...&s=<id>&shared=true" --start 25:40 --duration 60 \
     --weights weights.pt new_weights.pt
-# private match: add --cookies-from-browser chrome  (while signed in to VEO in Chrome)
-# results: link_tests/<match-id>/summary.csv plus <weights>.active.mp4 per model
+# results: link_tests/<game-id>/summary.csv plus <weights>.active.mp4 per model
+
+# just the clip, no test
+python tools/fetch_clip.py "<hudl or veo link>" --start 25:40 --duration 60 -o clip.mp4
 ```
+
+Hudl: schedule share links and vCloud embed links of free broadcasts; only the ~4 s stream pieces that
+cover the stretch are downloaded. VEO: shared match links through yt-dlp (`pip install -U yt-dlp`). ffmpeg must be on PATH.
 
 ---
 
