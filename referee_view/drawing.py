@@ -1,4 +1,8 @@
-"""Draws the view cone on the pitch, and a side panel with the top-down map and the call card."""
+"""Draws every official's view cone on the pitch and a side panel with the top-down map and the call card.
+
+Each official has one colour everywhere: ground they can see is a light wash of it, ground hidden from them is dark with
+stripes of it.
+"""
 from __future__ import annotations
 
 import cv2
@@ -7,9 +11,10 @@ import numpy as np
 from .visibility import BLOCKED, HIDDEN, NOT_IN_VIEW, OUTSIDE, PARTLY, SEEN, VISIBLE, classify
 
 # BGR
-COL_VISIBLE, COL_BLOCKED = (255, 215, 70), (50, 50, 235)
-COL_LABEL = {SEEN: COL_VISIBLE, PARTLY: (0, 170, 255), HIDDEN: COL_BLOCKED, NOT_IN_VIEW: (170, 170, 170)}
-COL_REF, COL_SPOT, COL_OFF = (0, 235, 255), (255, 255, 255), (92, 92, 92)
+COL_OFFICIAL = {"REF": (255, 200, 40), "AR1": (40, 150, 255), "AR2": (235, 90, 200)}
+NAMES = {"REF": "Referee", "AR1": "Assistant 1", "AR2": "Assistant 2"}
+COL_LABEL = {SEEN: (120, 230, 120), PARTLY: (0, 215, 255), HIDDEN: (60, 60, 240), NOT_IN_VIEW: (170, 170, 170)}
+COL_SPOT, COL_OFF, COL_PLAYER = (255, 255, 255), (92, 92, 92), (225, 225, 225)
 PANEL, GREY = (32, 32, 32), (175, 175, 175)
 FONT = cv2.FONT_HERSHEY_SIMPLEX
 STEP = 4  # the on-pitch overlay is worked out on every 4th pixel
@@ -19,15 +24,16 @@ def _text(img, s, x, y, scale, col=(255, 255, 255), thick=1):
     cv2.putText(img, s, (int(x), int(y)), FONT, scale, col, thick, cv2.LINE_AA)
 
 
-def _tint(img, cls, alpha):
-    """Blend the visible / blocked colours into img (uint8, in place); blocked areas also get stripes."""
+def _tint(img, cls, col, alpha):
+    """Wash the visible ground with col; darken the blocked ground and stripe it with col. In place."""
     layer, mask = img.copy(), cls != OUTSIDE
-    layer[cls == VISIBLE] = COL_VISIBLE
-    layer[cls == BLOCKED] = COL_BLOCKED
+    layer[cls == VISIBLE] = col
+    layer[cls == BLOCKED] = (20, 20, 20)
     img[mask] = cv2.addWeighted(layer, alpha, img, 1 - alpha, 0)[mask]
     yy, xx = np.ogrid[:cls.shape[0], :cls.shape[1]]
-    stripes = (cls == BLOCKED) & ((xx + yy) % 12 < 3)
-    img[stripes] = COL_BLOCKED
+    img[(cls == BLOCKED) & ((xx + yy) % 12 < 3)] = col
+    edge, _ = cv2.findContours(mask.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    cv2.drawContours(img, edge, -1, col, 2, cv2.LINE_AA)  # keeps the cones apart where they overlap
 
 
 def _overlay_on_pitch(img, st, cfg):
@@ -37,27 +43,34 @@ def _overlay_on_pitch(img, st, cfg):
     h = gm.k * (y - gm.y0)
     ok = h > 4
     h = np.where(ok, h, 1.0)
-    cls = classify(st["ref"], st["facing"], st["people"], (x - gm.cx) * gm.Hp / h, gm.f * gm.Hp / h, cfg)
-    cls[~ok] = OUTSIDE
-    _tint(img, cv2.resize(cls, (W, H), interpolation=cv2.INTER_NEAREST), 0.30)
+    for name, v in reversed(st["officials"].items()):  # the referee on top
+        cls = classify(v["ref"], v["facing"], v["people"], (x - gm.cx) * gm.Hp / h, gm.f * gm.Hp / h, cfg)
+        cls[~ok] = OUTSIDE
+        _tint(img, cv2.resize(cls, (W, H), interpolation=cv2.INTER_NEAREST), COL_OFFICIAL[name], 0.32)
+
+
+def _main(st):
+    """The view the map is centred on and the ball line is about: the referee, else the first assistant."""
+    name = next(n for n in COL_OFFICIAL if n in st["officials"])
+    return name, st["officials"][name]
 
 
 def _map(st, cfg, size):
     """Top-down map, same way up as the video: away from the camera is up."""
     m = np.full((size, size, 3), (52, 74, 46), np.uint8)
-    gm, (rx, rz), R = st["gm"], st["ref"], cfg.range_yd
+    gm, (rx, rz), R = st["gm"], _main(st)[1]["ref"], cfg.range_yd
     s = size / (2 * R)
     py, px = np.mgrid[:size, :size].astype(float)
     X, Z = rx + (px - size / 2) / s, rz - (py - size / 2) / s
-    cls = classify(st["ref"], st["facing"], st["people"], X, Z, cfg)
     # ground the camera does not show: nothing is known about who is there
     h = gm.f * gm.Hp / np.maximum(Z, 0.5)
     u, v = gm.cx + X * h / gm.Hp, gm.y0 + h / gm.k
     off = (Z < 0.5) | (u < 0) | (u >= 2 * gm.cx) | (v >= gm.H) | (v < 0)
     m[off] = (44, 44, 44)
-    cls_seen = np.where(off, OUTSIDE, cls).astype(np.uint8)
-    _tint(m, cls_seen, 0.62)
-    m[off & (cls != OUTSIDE)] = COL_OFF
+    for name, o in reversed(st["officials"].items()):
+        cls = classify(o["ref"], o["facing"], o["people"], X, Z, cfg)
+        m[off & (cls != OUTSIDE)] = COL_OFF
+        _tint(m, np.where(off, OUTSIDE, cls).astype(np.uint8), COL_OFFICIAL[name], 0.55)
 
     def at(q):
         return int(size / 2 + (q[0] - rx) * s), int(size / 2 - (q[1] - rz) * s)
@@ -65,16 +78,18 @@ def _map(st, cfg, size):
     for r in (10, 20, 30):
         cv2.circle(m, (size // 2, size // 2), int(r * s), (120, 130, 120), 1, cv2.LINE_AA)
         _text(m, f"{r}", size / 2 + 3, size / 2 + r * s - 3, 0.38, (180, 190, 180))
-    for p in st["players"]:
-        c = at(p["pos"])
-        cv2.circle(m, c, 6, (20, 20, 20), -1, cv2.LINE_AA)
-        cv2.circle(m, c, 5, COL_LABEL[p["label"]], -1, cv2.LINE_AA)
-    if st["spot"]:
-        cv2.drawMarker(m, at(st["spot"]["pos"]), COL_SPOT, cv2.MARKER_TILTED_CROSS, 12, 2, cv2.LINE_AA)
-    c = (size // 2, size // 2)
-    tip = (int(c[0] + 22 * st["facing"][0]), int(c[1] - 22 * st["facing"][1]))
-    cv2.arrowedLine(m, c, tip, COL_REF, 3, cv2.LINE_AA, tipLength=0.4)
-    cv2.circle(m, c, 7, COL_REF, -1, cv2.LINE_AA)
+    main = _main(st)[1]
+    for p in main["players"]:
+        cv2.circle(m, at(p["pos"]), 5, (20, 20, 20), -1, cv2.LINE_AA)
+        cv2.circle(m, at(p["pos"]), 4, COL_PLAYER, -1, cv2.LINE_AA)
+    if main["spot"]:
+        cv2.drawMarker(m, at(main["spot"]["pos"]), COL_SPOT, cv2.MARKER_TILTED_CROSS, 12, 2, cv2.LINE_AA)
+    for name, o in st["officials"].items():
+        c, col = at(o["ref"]), COL_OFFICIAL[name]
+        tip = (int(c[0] + 22 * o["facing"][0]), int(c[1] - 22 * o["facing"][1]))
+        for colour, extra in (((20, 20, 20), 3), (col, 0)):
+            cv2.arrowedLine(m, c, tip, colour, 3 + extra, cv2.LINE_AA, tipLength=0.4)
+            cv2.circle(m, c, 7 + extra // 2, colour, -1, cv2.LINE_AA)
     return m
 
 
@@ -83,40 +98,60 @@ def frame_size(W, H):
     return (W + max(int(0.40 * H), 240) + 1) // 2 * 2, H // 2 * 2
 
 
+def _swatch(p, x, y, u, col, striped):
+    w = int(24 * u)
+    box = p[int(y):int(y) + int(16 * u), int(x):int(x) + w]
+    box[:] = (26, 26, 26) if striped else col
+    if striped:
+        yy, xx = np.ogrid[:box.shape[0], :box.shape[1]]
+        box[(xx + yy) % 8 < 3] = col
+
+
 def _panel(st, cfg, call, w, h):
-    """Side panel: map, legend, the ball right now, and the call card."""
+    """Side panel: map, one legend row per official, the ball right now, and the call card."""
     p = np.full((h, w, 3), PANEL, np.uint8)
     u = w / 430  # text scale
     pad = int(14 * u)
     size = w - 2 * pad
-    _text(p, "Referee's view from above", pad, 34 * u, 0.70 * u)
+    _text(p, "Officials' view from above", pad, 34 * u, 0.70 * u)
     _text(p, "Rings every 10 yards", pad, 58 * u, 0.48 * u, GREY)
     y = int(72 * u)
     if st is None:
         _text(p, "Referee or facing not found", pad, y + 30 * u, 0.6 * u, GREY)
     else:
         p[y:y + size, pad:pad + size] = _map(st, cfg, size)
-        y += size
-        for i, (col, name) in enumerate([(COL_VISIBLE, "Can see"), (COL_BLOCKED, "Blocked"), (COL_OFF, "Off camera")]):
-            x = pad + i * size / 3
-            cv2.rectangle(p, (int(x), int(y + 12 * u)), (int(x + 16 * u), int(y + 28 * u)), col, -1)
-            _text(p, name, x + 23 * u, y + 26 * u, 0.50 * u)
-        s = st["spot"]
-        _text(p, "Ball now", pad, y + 64 * u, 0.50 * u, GREY)
-        if s is None:
-            _text(p, "not found", pad, y + 90 * u, 0.62 * u)
+    y += size + int(24 * u)
+    _text(p, "Can see", pad + 150 * u, y, 0.48 * u, GREY)
+    _text(p, "Blocked", pad + 230 * u, y, 0.48 * u, GREY)
+    _text(p, "Off camera", pad + 310 * u, y, 0.48 * u, GREY)
+    for name, col in COL_OFFICIAL.items():
+        y += int(28 * u)
+        here = st is not None and name in st["officials"]
+        _text(p, NAMES[name], pad, y, 0.55 * u, col if here else (95, 95, 95), 2 if here else 1)
+        if here:
+            _swatch(p, pad + 162 * u, y - 14 * u, u, col, False)
+            _swatch(p, pad + 242 * u, y - 14 * u, u, col, True)
+            _swatch(p, pad + 330 * u, y - 14 * u, u, COL_OFF, False)
         else:
-            _text(p, s["label"], pad, y + 90 * u, 0.62 * u, COL_LABEL[s["label"]], 2)
-            _text(p, f"{s['dist']:.0f} yd, {s['off']:.0f} deg off centre", pad + 165 * u, y + 90 * u, 0.55 * u)
+            _text(p, "not shown", pad + 162 * u, y, 0.48 * u, (95, 95, 95))
+    y += int(34 * u)
+    if st is not None and "REF" in st["officials"]:
+        s = st["officials"]["REF"]["spot"]
+        _text(p, "Ball for the referee", pad, y, 0.50 * u, GREY)
+        if s is None:
+            _text(p, "ball not found", pad, y + 26 * u, 0.62 * u)
+        else:
+            _text(p, s["label"], pad, y + 26 * u, 0.62 * u, COL_LABEL[s["label"]], 2)
+            _text(p, f"{s['dist']:.0f} yd, {s['off']:.0f} deg off centre", pad + 165 * u, y + 26 * u, 0.55 * u)
     if call:
-        _call_card(p, call, pad, int(72 * u) + size + int(118 * u), u)
+        _call_card(p, call, pad, y + int(46 * u), u)
     return p
 
 
 def _call_card(p, call, x, y, u):
     cv2.line(p, (x, y), (p.shape[1] - x, y), GREY, 1)
     _text(p, "Call credibility", x, y + 38 * u, 0.70 * u)
-    _text(p, f"{call['credibility']} / 100", x + 220 * u, y + 40 * u, 0.95 * u, COL_REF, 2)
+    _text(p, f"{call['credibility']} / 100", x + 220 * u, y + 40 * u, 0.95 * u, COL_OFFICIAL["REF"], 2)
     los = call["line_of_sight"]
     clear = "outside view" if los == NOT_IN_VIEW else f"{los}, {call['clear_pct']}% clear"
     for i, (name, value, note, col) in enumerate([
@@ -126,23 +161,23 @@ def _call_card(p, call, x, y, u):
         yy = y + (76 + 30 * i) * u
         _text(p, name, x, yy, 0.55 * u, GREY)
         _text(p, value, x + 150 * u, yy, 0.55 * u, thick=2)
-        _text(p, note, x + 200 * u, yy, 0.55 * u, col)
+        _text(p, note, x + (200 if value else 150) * u, yy, 0.55 * u, col)
 
 
 def draw_frame(img, st, cfg, call=None):
     """Annotated copy of one frame with the side panel. st: pipeline.view_state(...) or None."""
     if st is not None:
         _overlay_on_pitch(img, st, cfg)
-        for p in st["players"]:
-            x1, y1, x2, y2 = [int(v) for v in p["box"]]
-            w = max(x2 - x1, 8)
-            cv2.ellipse(img, ((x1 + x2) // 2, y2), (int(w * 0.7), max(int(w * 0.25), 3)), 0, 0, 360,
-                        COL_LABEL[p["label"]], 3, cv2.LINE_AA)
-        x1, y1, x2, y2 = [int(v) for v in st["ref_box"]]
-        cv2.rectangle(img, (x1, y1), (x2, y2), COL_REF, 2, cv2.LINE_AA)
-        _text(img, "REF", x1, y1 - 6, 0.6, COL_REF, 2)
-        if st["spot"]:
-            cv2.circle(img, tuple(int(v) for v in st["spot"]["px"]), 11, COL_SPOT, 2, cv2.LINE_AA)
+        for name, v in st["officials"].items():
+            col = COL_OFFICIAL[name]
+            x1, y1, x2, y2 = [int(c) for c in v["box"]]
+            cv2.rectangle(img, (x1, y1), (x2, y2), col, 2, cv2.LINE_AA)
+            (tw, th), _ = cv2.getTextSize(name, FONT, 0.6, 2)
+            cv2.rectangle(img, (x1 - 1, y1 - th - 8), (x1 + tw + 5, y1), col, -1)
+            _text(img, name, x1 + 2, y1 - 5, 0.6, (0, 0, 0), 2)
+        spot = _main(st)[1]["spot"]
+        if spot:
+            cv2.circle(img, tuple(int(c) for c in spot["px"]), 11, COL_SPOT, 2, cv2.LINE_AA)
     H, W = img.shape[:2]
     w, h = frame_size(W, H)
     return np.hstack([img[:h], _panel(st, cfg, call, w - W, h)])

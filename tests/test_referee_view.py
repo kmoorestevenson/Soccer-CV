@@ -8,7 +8,7 @@ import pytest
 from referee_view import orientation as ori
 from referee_view.calibration import focal_pair, ground_scale
 from referee_view.credibility import credibility
-from referee_view.pipeline import judge_call, pick_referee, view_state
+from referee_view.pipeline import covered, find_officials, judge_call, same_kit, view_state
 from referee_view.visibility import (BLOCKED, HIDDEN, NOT_IN_VIEW, OUTSIDE, SEEN, VISIBLE, ViewConfig, classify,
                                      clear_fraction, status)
 
@@ -91,7 +91,7 @@ def match(ball):
     """1 s of a still camera, referee with their back to it in mid-picture."""
     meta = {"fps": 30.0, "W": 1920, "H": 1080, "hfov": 42.0, "player_height_m": 1.78}
     rec = {"cam": [1, 0, 0, 0, 1, 0], "gp": [0.3, 100.0], "players": [[1, 930, 490, 990, 600, "referee", -1], [2, 1000, 330, 1040, 440, "player", 0]], "ball": ball,
-           "ref": {"box": [930, 490, 990, 600], "facing": [0.0, 1.0]}}
+           "officials": {"REF": {"box": [930, 490, 990, 600], "facing": [0.0, 1.0]}}}
     return meta, [dict(rec, f=i) for i in range(30)]
 
 
@@ -107,23 +107,49 @@ def test_call_without_ball_or_facing_is_not_scored():
     meta, frames = match(ball=None)
     assert judge_call(meta, frames, 0.5, CFG)["credibility"] is None
     for f in frames:
-        f["ref"] = None
+        f["officials"] = {}
     assert view_state(meta, frames[0], CFG) is None
     assert "referee" in judge_call(meta, frames, 0.5, CFG, spot_px=(960, 450))["reason"]
 
 
-def test_main_referee_is_kept_through_gaps_and_track_swaps():
+def officials_clip(main_from=0, bib=False):
     meta, _ = match(ball=None)
     crowd = [[j, 700 + 60 * j, 400, 730 + 60 * j, 520, "player", 0] for j in range(8)]
     frames = []
     for i in range(30):
         main, assistant = [900 + 2 * i, 420, 940 + 2 * i, 540], [100, 200, 120, 260]
         frames.append({"f": i, "cam": [1, 0, 5 * i, 0, 1, 0], "gp": [0.3, 100.0], "players": crowd,
-                       "refs": [[*assistant, 0.9]] + ([] if 10 <= i < 16 else [[*main, 0.8]])})
-    got = pick_referee(meta, frames)
-    assert all(abs(b[0] - (900 + 2 * i)) < 3 for i, b in enumerate(got))
+                       "refs": [[*assistant, 0.9]] + ([] if 10 <= i < 16 or i < main_from else [[*main, 0.8]])
+                       + ([[1700, 200, 1720, 260, 0.5]] if bib else [])})
+    return meta, frames
+
+
+def test_referee_and_assistant_are_told_apart_through_gaps():
+    got = find_officials(*officials_clip())
+    assert list(got) == ["REF", "AR1"]
+    assert all(abs(b[0] - (900 + 2 * i)) < 3 for i, b in enumerate(got["REF"]))
+    assert all(b[0] == 100 for b in got["AR1"])
+
+
+def test_assistant_is_not_called_referee_before_the_referee_appears():
+    got = find_officials(*officials_clip(main_from=18))
+    assert got["REF"][:18] == [None] * 18 and got["REF"][20] and got["AR1"][0]
+
+
+def test_bibs_in_another_colour_are_left_out():
+    lime, orange = (-50, 45), (30, 45)
+    colours = lambda paths: [orange if min(p.values())[0] == 1700 else lime for p in paths]
+    assert list(find_officials(*officials_clip(bib=True), colours)) == ["REF", "AR1"]
+    assert same_kit(lime, (-25, 13)) and not same_kit(lime, (4, 4)) and same_kit((0, 0), (5, 5))
 
 
 def test_ball_far_from_everybody_is_ignored():
     meta, frames = match(ball=[100, 260, 0])
-    assert view_state(meta, frames[0], CFG)["spot"] is None
+    assert view_state(meta, frames[0], CFG)["officials"]["REF"]["spot"] is None
+
+
+def test_someone_in_front_covers_an_official():
+    ar = [100, 200, 130, 270]
+    assert covered(ar, [[1, 95, 215, 130, 300, "player", 0]])
+    assert not covered(ar, [[1, 95, 180, 130, 260, "player", 0]])       # behind
+    assert not covered(ar, [[1, 101, 201, 131, 271, "referee", -1]])    # the official's own box

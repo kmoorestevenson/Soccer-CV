@@ -183,7 +183,7 @@ cover the stretch are downloaded. VEO: shared match links through yt-dlp (`pip i
 
 ## Referee View
 
-Finds the main referee, reads which way their body faces, and shows what they could and could not see.
+Finds the referee and the assistants, reads which way their bodies face, and shows what each could and could not see.
 
 ```bash
 # 1. once per clip (slow). The body-pose model (yolo26m-pose.pt) is downloaded on first use
@@ -199,8 +199,9 @@ python -m referee_view calls match.mp4 match.refview.json.gz --at 12.4          
 python -m referee_view calls match.mp4 match.refview.json.gz --at 12.4 --spot 910 455   # ... or at this pixel
 ```
 
-Blue ground is what the referee can see, red striped ground is hidden behind somebody, grey on the map is off camera, so
-nobody knows who stood there. `--fov` (default 120 degrees) and `--range` (default 40 yards) set the cone.
+Each official has one colour everywhere: referee blue, assistant 1 orange, assistant 2 purple. A light wash is ground they
+can see, dark ground with stripes is hidden from them behind somebody, and grey on the map is off camera, so nobody knows
+who stood there. Call credibility is about the referee; `view.csv` lists what each official could see of every player. `--fov` (default 120 degrees) and `--range` (default 40 yards) set the cone.
 
 ### Credibility = angle of view + proximity
 
@@ -222,7 +223,7 @@ poor one ([Johansen & Erikstad 2021](https://pmc.ncbi.nlm.nih.gov/articles/PMC78
 
 | Step | Approach (file) |
 |---|---|
-| Which referee | Referee boxes linked into paths; the one nearest the middle of the players is the main referee (`pipeline.py`) |
+| Who is who | Referee boxes linked into paths; the one nearest the middle of the players is the referee, up to two others in the same kit are assistants (`pipeline.py`) |
 | Body orientation | Pose model on the referee: signed shoulder width gives towards / away; nose, knees and running direction give the side; smoothed over about 0.3 s (`orientation.py`) |
 | Yards and angles while zooming | Focal length measured from how the background shifts as the camera turns; one ground scale for the whole clip (`calibration.py`) |
 | Blocked areas | Every other person hides the ground behind them, as an upright cylinder (`visibility.py`) |
@@ -232,6 +233,8 @@ poor one ([Johansen & Erikstad 2021](https://pmc.ncbi.nlm.nih.gov/articles/PMC78
 * **Body, not eyes**: a referee looking over their shoulder is shown as looking where the chest points.
 * The incident defaults to the ball. An airborne ball reads as further away; a ball far from everybody is ignored. When
   the ball was missed, give `--spot`.
+* An assistant in a different kit colour from the referee is left out. Assistants on the camera's own touchline are rarely
+  in the picture.
 * People off camera or missed by the detector cast no shadow.
 * The whistle finder misses some whistles and can pick up other sounds; use `--at` for a known moment.
 * If the camera never turns, zoom cannot be measured and `--hfov` (default 70) is used.

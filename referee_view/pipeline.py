@@ -28,6 +28,9 @@ from .visibility import NOT_IN_VIEW, ViewConfig, status, view_label
 BALL_MAX_GAP = 8        # accept a coasting ball for this many frames, as Active Play does
 BALL_MAX_FAR_YD = 12.0  # a "ball" further than this from everybody is not used
 WHISTLE_LAG_S = 1.0     # a whistle comes about this long after what it is for
+OFFICIALS = ("REF", "AR1", "AR2")
+MIN_ASSISTANT_S = 0.8   # an assistant has to be found for at least this long
+MAX_RUN_YD_S = 8.0
 CARD_S = 3.0            # how long the call card stays on screen
 CALL_WINDOW_S = 0.5     # a call is judged on the frames this close to the incident
 
@@ -91,37 +94,110 @@ def referee_paths(frames, max_gap=15):
     return paths
 
 
-def pick_referee(meta, frames, max_gap=15):
-    """Box of the main referee in every frame (None when not found).
+def middle_distance(meta, frames, path):
+    """Mean distance in yards from a path to the middle of the players (small for the main referee)."""
+    out = []
+    for i, box in path.items():
+        gm = ground_of(meta, frames[i])
+        others = [] if gm is None else [gm.to_ground(*foot(p[1:5])) for p in frames[i]["players"] if p[5] != "referee"]
+        if others:
+            out.append(math.dist(gm.to_ground(*foot(box)), np.median(others, axis=0)))
+    return float(np.mean(out)) if out else np.inf
 
-    Assistants and lime bibs are also detected as referees. The main referee is the path that stays nearest the middle
-    of the players. Gaps up to max_gap frames are filled by following the camera and the referee's own movement.
-    """
-    ranked = []
-    for path in referee_paths(frames, max_gap):
-        if len(path) < 5:
-            continue
-        cost = []
-        for i, box in path.items():
-            gm = ground_of(meta, frames[i])
-            others = [] if gm is None else [gm.to_ground(*foot(p[1:5])) for p in frames[i]["players"] if p[5] != "referee"]
-            if others:
-                cost.append(math.dist(gm.to_ground(*foot(box)), np.median(others, axis=0)))
-        if cost:
-            ranked.append((np.mean(cost), path))
-    out = [None] * len(frames)
-    for _, path in sorted(ranked, key=lambda r: r[0]):
-        known = sorted(path)
-        for a, b in zip(known, known[1:] + [None]):
-            for i in range(a, b or a + 1):
-                if out[i] is not None:
-                    continue
-                here = _move(frames[a], frames[i], path[a])
-                if i > a:
-                    w = (i - a) / (b - a)
-                    here = (1 - w) * here + w * _move(frames[b], frames[i], path[b])
-                out[i] = [round(float(v), 1) for v in here]
+
+def reachable(meta, frames, person, path):
+    """Could the person seen on `person` also be the one on `path`: never at once, and close enough to run there."""
+    if person.keys() & path.keys():
+        return False
+    a, b = min(((i, j) for i in (min(person), max(person)) for j in (min(path), max(path))), key=lambda t: abs(t[0] - t[1]))
+    gm = ground_of(meta, frames[b])
+    if gm is None:
+        return False
+    x, y = foot(_move(frames[a], frames[b], person[a]))
+    if y <= gm.y0 + 2 / gm.k:
+        return False
+    d = math.dist(gm.to_ground(x, y), gm.to_ground(*foot(path[b])))
+    return d < 4.0 + MAX_RUN_YD_S * abs(a - b) / meta["fps"]
+
+
+def same_kit(a, b):
+    """Do two shirt colours (a, b of Lab, centred on grey) belong to the officials of one match? Hue, as light varies."""
+    a, b = np.asarray(a, float), np.asarray(b, float)
+    if np.hypot(*a) < 15:  # black or grey kit
+        return math.dist(a, b) < 20
+    diff = math.degrees(abs(math.atan2(a[0] * b[1] - a[1] * b[0], a @ b)))
+    return np.hypot(*b) > 10 and diff < 35
+
+
+def shirt_colours(video, paths, samples=9):
+    """Median shirt colour (a, b of Lab, centred on grey) of every path."""
+    cap, *_ = open_video(video)
+    out = []
+    for path in paths:
+        ks, cols = sorted(path), []
+        for i in np.unique(np.linspace(0, len(ks) - 1, samples).astype(int)):
+            cap.set(cv2.CAP_PROP_POS_FRAMES, ks[i])
+            ok, img = cap.read()
+            x1, y1, x2, y2 = path[ks[i]]
+            w, h = x2 - x1, y2 - y1
+            crop = img[max(int(y1 + .2 * h), 0):int(y1 + .42 * h), max(int(x1 + .3 * w), 0):int(x2 - .3 * w)] if ok else None
+            if crop is not None and crop.size:
+                cols.append(np.median(cv2.cvtColor(crop, cv2.COLOR_BGR2LAB).reshape(-1, 3), axis=0)[1:])
+        out.append(np.median(cols, axis=0) - 128.0 if cols else np.zeros(2))
+    cap.release()
     return out
+
+
+def fill_gaps(frames, path, max_gap):
+    """Box per frame; gaps up to max_gap frames are filled from the camera and the person's own movement."""
+    out, known = [None] * len(frames), sorted(path)
+    for a, b in zip(known, known[1:] + [None]):
+        out[a] = [round(float(v), 1) for v in path[a]]
+        if b is None or b - a - 1 > max_gap:
+            continue
+        for i in range(a + 1, b):
+            w = (i - a) / (b - a)
+            here = (1 - w) * _move(frames[a], frames[i], path[a]) + w * _move(frames[b], frames[i], path[b])
+            out[i] = [round(float(v), 1) for v in here]
+    return out
+
+
+def find_officials(meta, frames, colours_of=None, max_gap=15):
+    """{'REF': boxes, 'AR1': boxes, ...}: one box or None per frame for the main referee and up to two assistants.
+
+    The main referee is the person nearest the middle of the players. Others only count as assistants in the same kit,
+    which leaves out bibs and spectators that the detector takes for referees. Paths broken by a gap are joined when the
+    same person could have run from one to the other. colours_of(paths) gives the shirt colours; None skips the check.
+    """
+    paths = [p for p in referee_paths(frames, max_gap) if len(p) >= 5]
+    if not paths:
+        return {}
+    longest = max(len(p) for p in paths)
+    dist = [middle_distance(meta, frames, p) for p in paths]
+    main = min((i for i, p in enumerate(paths) if len(p) >= 0.25 * longest), key=lambda i: dist[i])
+    kit = colours_of(paths) if colours_of else None
+    left = [i for i in range(len(paths)) if i != main and (kit is None or same_kit(kit[main], kit[i]))]
+    people = []
+    for name in OFFICIALS:
+        if name == "REF":
+            first = main
+        else:
+            left.sort(key=lambda i: -len(paths[i]))
+            if not left or len(paths[left[0]]) < MIN_ASSISTANT_S * meta["fps"]:
+                break
+            first = left.pop(0)
+        person, joined = dict(paths[first]), True
+        while joined:
+            joined = False
+            for i in sorted(left, key=lambda i: min(abs(a - b) for a in (min(person), max(person))
+                                                    for b in (min(paths[i]), max(paths[i])))):
+                if abs(dist[i] - dist[first]) < 12 and reachable(meta, frames, person, paths[i]):
+                    person.update(paths[i])
+                    left.remove(i)
+                    joined = True
+                    break
+        people.append((name, person))
+    return {name: fill_gaps(frames, person, max_gap) for name, person in people}
 
 
 def sideways_speed(frames, refs, i, fps, half=5):
@@ -134,8 +210,19 @@ def sideways_speed(frames, refs, i, fps, half=5):
     return float((pb[0] - pa[0]) / max(refs[i][3] - refs[i][1], 1.0) / ((b - a) / fps))
 
 
-def add_facing(meta, frames, refs, keypoints):
-    """Write rec['ref'] = {'box', 'facing' (X, Z) or None} from the raw keypoints of every frame."""
+def covered(box, players, share=0.25):
+    """Is somebody standing in front of this person? The pose model then reads the wrong body."""
+    x1, y1, x2, y2 = box
+    for p in players:
+        a1, b1, a2, b2 = p[1:5]
+        inter = max(min(x2, a2) - max(x1, a1), 0) * max(min(y2, b2) - max(y1, b1), 0)
+        if b2 > y2 and inter > share * (x2 - x1) * (y2 - y1) and not same_person(p[1:5], box):
+            return True
+    return False
+
+
+def add_facing(meta, frames, name, refs, keypoints):
+    """Write rec['officials'][name] = {'box', 'facing' (X, Z) or None} from the raw keypoints of every frame."""
     heights = []
     for rec, r in zip(frames, refs):
         gm = ground_of(meta, rec) if r is not None else None
@@ -153,8 +240,8 @@ def add_facing(meta, frames, refs, keypoints):
         side = ori.side_evidence(k, heights[i], sideways_speed(frames, refs, i, meta["fps"]))
         vecs.append(ori.facing_vector(ratio, side, full, math.atan2(X, Z)))
     for rec, r, v in zip(frames, refs, ori.smooth_directions(vecs)):
-        rec["ref"] = None if r is None else {
-            "box": r, "facing": None if v is None else [round(float(c), 4) for c in v]}
+        if r is not None:
+            rec["officials"][name] = {"box": r, "facing": None if v is None else [round(float(c), 4) for c in v]}
 
 
 def analyze(video, out_path, detector=None, pose=None, players_from=None, hfov=70.0, player_height_m=1.78,
@@ -167,33 +254,38 @@ def analyze(video, out_path, detector=None, pose=None, players_from=None, hfov=7
         meta, frames = active_play.analyze(video, detector, out_path, hfov, player_height_m, max_frames, quiet)
     if not calibrate(video, meta, frames, quiet):
         sys.stderr.write(f"camera barely moves, zoom not measured: assuming --hfov {meta['hfov']:g}\n")
-    refs = pick_referee(meta, frames)
+    people = find_officials(meta, frames, lambda paths: shirt_colours(video, paths))
     cap, *_ = open_video(video)
-    bar, kps = Progress(len(frames), "ref pose", quiet=quiet), []
-    for i, r in enumerate(refs, 1):
+    bar, kps = Progress(len(frames), "ref pose", quiet=quiet), {name: [] for name in people}
+    for i, rec in enumerate(frames):
+        rec["officials"] = {}
         ok, frame = cap.read()
-        # half a body at the edge of the picture gives a wrong shoulder width
-        whole = r is not None and r[0] > 6 and r[2] < meta["W"] - 6
-        kps.append(pose.keypoints(frame, r) if ok and whole else None)
-        if i % 5 == 0 or i == len(refs):
-            bar.update(i)
+        for name, boxes in people.items():
+            r = boxes[i]
+            # half a body at the edge of the picture gives a wrong shoulder width
+            whole = r is not None and r[0] > 6 and r[2] < meta["W"] - 6 and not covered(r, rec["players"])
+            kps[name].append(pose.keypoints(frame, r) if ok and whole else None)
+        if (i + 1) % 5 == 0 or i + 1 == len(frames):
+            bar.update(i + 1)
     bar.close()
     cap.release()
-    add_facing(meta, frames, refs, kps)
+    for name, boxes in people.items():
+        add_facing(meta, frames, name, boxes, kps[name])
     with gzip.open(out_path, "wt") as fh:
         json.dump({"meta": meta, "frames": frames}, fh)
     if not quiet:
         n = len(frames) or 1
-        found = sum(r["ref"] is not None for r in frames)
-        faced = sum(bool(r["ref"] and r["ref"]["facing"]) for r in frames)
-        sys.stderr.write(f"referee in {100 * found / n:.0f}% of frames, facing known in {100 * faced / n:.0f}%\n"
-                         f"analysis -> {out_path}\n")
+        for name in OFFICIALS:
+            found = [r["officials"][name] for r in frames if name in r["officials"]]
+            faced = sum(bool(o["facing"]) for o in found)
+            sys.stderr.write(f"{name}: in {100 * len(found) / n:.0f}% of frames, facing known in {100 * faced / n:.0f}%\n")
+        sys.stderr.write(f"analysis -> {out_path}\n")
     return meta, frames
 
 
 def load_view(path):
     meta, frames = load_analysis(path)
-    if frames and "ref" not in frames[0]:
+    if frames and "officials" not in frames[0]:
         raise SystemExit(f"{path} has no referee data. Make it with:  python -m referee_view analyze")
     return meta, frames
 
@@ -206,37 +298,45 @@ def same_person(a, b):
 
 
 def view_state(meta, rec, cfg: ViewConfig, spot_px=None):
-    """Everything known about the referee's view in one frame, or None without a referee and a facing direction.
+    """What every official can see in one frame, or None when no official has a known facing direction.
 
+    {'gm', 'officials': {name: {'ref', 'facing', 'box', 'people', 'players', 'spot'}}}
     spot_px: pixel position of the incident; defaults to the ball.
     """
-    gm, ref = ground_of(meta, rec), rec["ref"]
-    if gm is None or not ref or not ref["facing"]:
+    gm = ground_of(meta, rec)
+    if gm is None:
         return None
-    pos = gm.to_ground(*foot(ref["box"]))
-    others = [(p, gm.to_ground(*foot(p[1:5]))) for p in rec["players"] if not same_person(p[1:5], ref["box"])]
-    st = {"gm": gm, "ref": pos, "facing": ref["facing"], "ref_box": ref["box"], "people": [q for _, q in others],
-          "players": [], "spot": None}
+    spot, from_ball = None, spot_px is None
+    if from_ball and rec["ball"] is not None and rec["ball"][2] <= BALL_MAX_GAP:
+        spot_px = rec["ball"][:2]
+    everybody = [(p, gm.to_ground(*foot(p[1:5]))) for p in rec["players"]]
+    if spot_px is not None and spot_px[1] > gm.y0 + 2 / gm.k:
+        spot = gm.to_ground(*spot_px)
+        if from_ball and min((math.dist(spot, q) for _, q in everybody), default=np.inf) > BALL_MAX_FAR_YD:
+            spot = None  # a ball in the air or among the spectators: its place on the ground is not known
+    views = {name: official_view(gm, o, everybody, spot, spot_px, cfg)
+             for name, o in rec["officials"].items() if o["facing"]}
+    return {"gm": gm, "officials": views} if views else None
+
+
+def official_view(gm, official, everybody, spot, spot_px, cfg):
+    pos, facing = gm.to_ground(*foot(official["box"])), official["facing"]
+    others = [(p, q) for p, q in everybody if not same_person(p[1:5], official["box"])]
+    view = {"ref": pos, "facing": facing, "box": official["box"], "people": [q for _, q in others], "players": [], "spot": None}
     for i, (p, q) in enumerate(others):
         if p[5] == "referee":
             continue
-        label, clear, off, dist = status(pos, ref["facing"], q, [o for j, (_, o) in enumerate(others) if j != i], cfg)
-        st["players"].append({"id": p[0], "box": p[1:5], "pos": q, "role": p[5], "team": p[6], "label": label,
-                              "clear": clear, "off": off, "dist": dist})
-    from_ball = spot_px is None
-    if from_ball and rec["ball"] is not None and rec["ball"][2] <= BALL_MAX_GAP:
-        spot_px = rec["ball"][:2]
-    if spot_px is not None and spot_px[1] > gm.y0 + 2 / gm.k:
-        q = gm.to_ground(*spot_px)
-        if from_ball and min((math.dist(q, o) for _, o in others), default=np.inf) > BALL_MAX_FAR_YD:
-            return st  # a ball in the air or among the spectators: its place on the ground is not known
-        # the people in the incident are what the referee has to see, not what blocks it
-        block = [o for _, o in others if math.dist(o, q) > 1.0]
-        label, clear, off, dist = status(pos, ref["facing"], q, block, cfg)
-        st["spot"] = {"px": list(spot_px), "pos": q, "label": label, "clear": clear, "off": off, "dist": dist,
-                      "angle_score": angle_score(off, cfg.fov_deg), "proximity_score": proximity_score(dist),
-                      "credibility": credibility(off, dist, cfg.fov_deg)}
-    return st
+        label, clear, off, dist = status(pos, facing, q, [o for j, (_, o) in enumerate(others) if j != i], cfg)
+        view["players"].append({"id": p[0], "box": p[1:5], "pos": q, "role": p[5], "team": p[6], "label": label,
+                                "clear": clear, "off": off, "dist": dist})
+    if spot is not None:
+        # the people in the incident are what the official has to see, not what blocks it
+        block = [o for _, o in others if math.dist(o, spot) > 1.0]
+        label, clear, off, dist = status(pos, facing, spot, block, cfg)
+        view["spot"] = {"px": list(spot_px), "pos": spot, "label": label, "clear": clear, "off": off, "dist": dist,
+                        "angle_score": angle_score(off, cfg.fov_deg), "proximity_score": proximity_score(dist),
+                        "credibility": credibility(off, dist, cfg.fov_deg)}
+    return view
 
 
 # ------------------------------------------------------------------ calls
@@ -250,7 +350,7 @@ def whistle_times(video):
 
 
 def judge_call(meta, frames, t, cfg: ViewConfig, spot_px=None):
-    """Referee's view of the incident at time t (s): medians over the frames within CALL_WINDOW_S.
+    """Main referee's view of the incident at time t (s): medians over the frames within CALL_WINDOW_S.
 
     spot_px is a pixel in the frame at time t; it is moved with the camera in the frames around it.
     """
@@ -266,9 +366,10 @@ def judge_call(meta, frames, t, cfg: ViewConfig, spot_px=None):
         if spot_px is not None:
             px = apply(np.linalg.inv(cam_matrix(rec)), apply(cam_matrix(frames[mid]), [spot_px]))[0].tolist()
         st = view_state(meta, rec, cfg, px)
-        no_ref += st is None
-        if st and st["spot"]:
-            spots.append((rec["f"], st["spot"]))
+        ref = st and st["officials"].get("REF")
+        no_ref += not ref
+        if ref and ref["spot"]:
+            spots.append((rec["f"], ref["spot"]))
     if len(spots) < 3:
         return dict(call, reason="referee not found or facing unknown" if no_ref > half
                     else "ball not found: give the incident's position with --spot")
@@ -339,8 +440,8 @@ def render(video, meta, frames, out_path, cfg: ViewConfig, calls=(), csv_path=No
         shown = [c for c in calls if c["credibility"] is not None and 0 <= t - c.get("whistle_s", c["time_s"]) < CARD_S]
         vw.write(draw_frame(img, st, cfg, shown[-1] if shown else None))
         if st:
-            rows += [[rec["f"], round(t, 3), p["id"], p["role"], p["team"], p["label"], round(100 * p["clear"]),
-                      round(p["off"], 1), round(p["dist"], 1)] for p in st["players"]]
+            rows += [[rec["f"], round(t, 3), name, p["id"], p["role"], p["team"], p["label"], round(100 * p["clear"]),
+                      round(p["off"], 1), round(p["dist"], 1)] for name, v in st["officials"].items() for p in v["players"]]
         if n % 5 == 0 or n == len(frames):
             bar.update(n)
     bar.close()
@@ -356,7 +457,8 @@ def render(video, meta, frames, out_path, cfg: ViewConfig, calls=(), csv_path=No
     if csv_path:
         with open(csv_path, "w", newline="") as fh:
             w = csv.writer(fh)
-            w.writerow(["frame", "time_s", "player_id", "role", "team", "view", "clear_pct", "angle_off_deg", "dist_to_ref_yd"])
+            w.writerow(["frame", "time_s", "official", "player_id", "role", "team", "view", "clear_pct", "angle_off_deg",
+                        "dist_yd"])
             w.writerows(rows)
     if not quiet:
         sys.stderr.write(f"rendered -> {out_path}\n")
