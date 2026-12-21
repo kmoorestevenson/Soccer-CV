@@ -15,7 +15,7 @@ import numpy as np
 
 from .active_play import ActivePlayConfig, ActivePlayEngine
 from .camera import CameraMotion, apply
-from .detectors import BALL
+from .detectors import BALL, REFEREE
 from .ground import GroundModel
 from .tracking import BallTracker, PlayerTracker, RoleClassifier
 
@@ -108,6 +108,8 @@ def analyze(video, detector, out_path, hfov=70.0, player_height_m=1.78, max_fram
             "gp": gm.params(),
             "players": [[t.id, *[round(float(v), 1) for v in t.box], t.role, t.team] for t in vis],
             "ball": None if ball is None else [round(ball["x"], 1), round(ball["y"], 1), ball["missed"]],
+            # this frame's own referee boxes: a track keeps its voted role even after it swaps person (used by referee_view)
+            "refs": [[*[round(float(v), 1) for v in d.box], round(float(d.score), 2)] for d in dets if d.label == REFEREE],
         })
         i += 1
         if i % 5 == 0 or i == total:

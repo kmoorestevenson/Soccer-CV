@@ -6,3 +6,4 @@ scipy
 scikit-learn  # stoppage_detection/train_baseline.py
 onnxruntime  # optional: soccer_active_play with .onnx weights
 yt-dlp  # optional: VEO links in tools/fetch_clip.py
+pytest  # optional: tests/
