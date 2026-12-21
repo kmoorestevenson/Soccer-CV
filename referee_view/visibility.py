@@ -67,13 +67,15 @@ def clear_fraction(ref, target, people, cfg, half_width=0.30, n=41):
     return float(clear.mean())
 
 
+def view_label(off_deg, clear, cfg):
+    if off_deg > cfg.fov_deg / 2:
+        return NOT_IN_VIEW
+    return SEEN if clear >= 0.6 else PARTLY if clear >= 0.2 else HIDDEN
+
+
 def status(ref, facing, target, others, cfg):
     """How the referee sees one person or spot: (label, clear share, angle off the centre of view, distance in yards)."""
     dx, dz = target[0] - ref[0], target[1] - ref[1]
     off, dist = float(angle_off(facing, dx, dz)), math.hypot(dx, dz)
     clear = clear_fraction(ref, target, others, cfg)
-    if off > cfg.fov_deg / 2:
-        label = NOT_IN_VIEW
-    else:
-        label = SEEN if clear >= 0.6 else PARTLY if clear >= 0.2 else HIDDEN
-    return label, clear, off, dist
+    return view_label(off, clear, cfg), clear, off, dist

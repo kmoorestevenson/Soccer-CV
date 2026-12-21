@@ -9,7 +9,6 @@ import os
 import shutil
 import subprocess
 import sys
-from collections import Counter
 from pathlib import Path
 
 import cv2
@@ -24,7 +23,7 @@ from . import orientation as ori
 from .calibration import calibrate
 from .credibility import angle_score, credibility, proximity_score
 from .drawing import draw_frame, frame_size
-from .visibility import NOT_IN_VIEW, ViewConfig, status
+from .visibility import NOT_IN_VIEW, ViewConfig, status, view_label
 
 BALL_MAX_GAP = 8        # accept a coasting ball for this many frames, as Active Play does
 BALL_MAX_FAR_YD = 12.0  # a "ball" further than this from everybody is not used
@@ -173,7 +172,9 @@ def analyze(video, out_path, detector=None, pose=None, players_from=None, hfov=7
     bar, kps = Progress(len(frames), "ref pose", quiet=quiet), []
     for i, r in enumerate(refs, 1):
         ok, frame = cap.read()
-        kps.append(pose.keypoints(frame, r) if ok and r is not None else None)
+        # half a body at the edge of the picture gives a wrong shoulder width
+        whole = r is not None and r[0] > 6 and r[2] < meta["W"] - 6
+        kps.append(pose.keypoints(frame, r) if ok and whole else None)
         if i % 5 == 0 or i == len(refs):
             bar.update(i)
     bar.close()
@@ -277,7 +278,7 @@ def judge_call(meta, frames, t, cfg: ViewConfig, spot_px=None):
                 credibility=round(math.sqrt(med["angle_score"] * med["proximity_score"])),
                 angle_score=round(med["angle_score"]), proximity_score=round(med["proximity_score"]),
                 angle_off_deg=round(med["off"]), distance_yd=round(med["dist"], 1),
-                clear_pct=round(100 * med["clear"]), line_of_sight=Counter(s["label"] for _, s in spots).most_common(1)[0][0],
+                clear_pct=round(100 * med["clear"]), line_of_sight=view_label(med["off"], med["clear"], cfg),
                 frames_used=len(spots), reason="")
     if call["line_of_sight"] == NOT_IN_VIEW:
         call["reason"] = "incident outside the referee's field of view"

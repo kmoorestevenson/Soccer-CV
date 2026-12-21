@@ -93,7 +93,7 @@ def _panel(st, cfg, call, w, h):
     _text(p, "Rings every 10 yards", pad, 58 * u, 0.48 * u, GREY)
     y = int(72 * u)
     if st is None:
-        _text(p, "Referee not found", pad, y + 30 * u, 0.6 * u, GREY)
+        _text(p, "Referee or facing not found", pad, y + 30 * u, 0.6 * u, GREY)
     else:
         p[y:y + size, pad:pad + size] = _map(st, cfg, size)
         y += size
