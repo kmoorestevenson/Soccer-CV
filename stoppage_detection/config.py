@@ -51,12 +51,7 @@ BRIDGE_BALL = True            # draw the predicted ball and make the search crop
 WHISTLE_SR = 16000            # audio sample rate used to look for whistles
 WHISTLE_BANNER_S = 4.0        # how long the STOPPAGE banner stays up after a whistle starts
 
-# ------------------------------------------------- clips for labeling (export_clips.py, label_clips.py)
-CLIP_PRE_S = 4.0              # seconds of video kept before the whistle starts (the contact happens before it)
-CLIP_POST_S = 2.0             # ... and after it (the restart / player on the ground shows up here)
-CLIP_WIDTH = 960              # exported clip width in px (a quick-to-label size; raise for training at higher res)
-NEGATIVE_MIN_GAP_S = 10.0     # random "play continues" clips stay at least this far from any whistle
-
+# ------------------------------------------------- labels (label_clips.py)
 # What you can label a clip as: key pressed -> label written to labels.csv.
 # Decide your rules ONCE and keep them (e.g. does handball count as a foul?). Suggested:
 #   foul            any foul or handball the referee whistles for, with or without a card or an injury
@@ -67,7 +62,6 @@ NEGATIVE_MIN_GAP_S = 10.0     # random "play continues" clips stay at least this
 #   not_a_stoppage  the whistle was a fan / bench / another match, play carried on
 LABELS = {"1": "foul", "2": "offside", "3": "injury_no_foul", "4": "period_end",
           "5": "other_stoppage", "6": "not_a_stoppage"}
-RANDOM_LABEL = "play_continues"   # pre-filled on the random clips with no whistle
 
 # --------------------------------------------------------- jersey colors you can type in
 NAMED_COLORS = {  # BGR

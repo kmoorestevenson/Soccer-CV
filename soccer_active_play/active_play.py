@@ -10,7 +10,7 @@ class ActivePlayConfig:
     radius_yd: float = 5.0        # adjustable radius, in yards
     exit_margin: float = 0.15     # hysteresis: once active, stay active until radius * (1 + margin)
     min_active_frames: int = 4    # ...and for at least this many frames (stops 1-frame flicker)
-    max_ball_gap: int = 15        # accept the coasting (predicted) ball for this many frames
+    max_ball_gap: int = 8         # accept the coasting (predicted) ball for this many frames (= tracker max_missed)
     include_referee: bool = False
 
 

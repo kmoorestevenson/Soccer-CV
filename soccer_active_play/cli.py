@@ -15,8 +15,11 @@ def _add_detector_args(p):
     p.add_argument("--class-map", help="override, e.g. '0:ball,1:goalkeeper,2:player,3:referee' "
                                        "(default: read from the model's own class names)")
     p.add_argument("--imgsz", type=int, help="inference size (default 1280; the model was trained at 640 - try both)")
+    p.add_argument("--ball-fallback-imgsz", type=int, default=640,
+                   help="when the main pass finds no ball, retry the full frame at this size (default 640; 0 = off). "
+                        "Catches the large ball in zoomed-in shots")
     p.add_argument("--ball-tiles", action="store_true",
-                   help="when the ball is missed, retry on native-resolution tiles (helps the tiny ball)")
+                   help="when both passes miss the ball, also retry on native-resolution tiles (slow)")
     p.add_argument("--player-conf", type=float, default=0.35)
     p.add_argument("--ball-conf", type=float, default=0.10)
     p.add_argument("--device", help="e.g. 0, cuda:0, mps, cpu (ultralytics .pt only)")
@@ -45,7 +48,7 @@ def _detector(a):
         raise SystemExit("--weights model.pt|model.onnx is required for --detector yolo (or use --detector color)")
     conf = {"player": a.player_conf, "goalkeeper": a.player_conf, "referee": a.player_conf, "ball": a.ball_conf}
     return make_detector(a.weights, parse_class_map(a.class_map) if a.class_map else None, a.imgsz, conf,
-                         a.ball_tiles, a.device)
+                         a.ball_tiles, a.device, a.ball_fallback_imgsz)
 
 
 def main(argv=None):
