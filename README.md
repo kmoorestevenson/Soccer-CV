@@ -1,10 +1,12 @@
 # Soccer CV
 
-Computer-vision tools for amateur soccer match video (VEO / Hudl style halfline cameras). Both tools use the
+Computer-vision tools for amateur soccer match video (VEO / Hudl style halfline cameras). All tools use the
 bundled YOLO model (`weights.pt`) to find players, goalkeepers, referees and the ball, then build on that:
 
 - **Active Play** (`soccer_active_play/`): highlights every player within an adjustable radius (default 5 yards)
   of the ball, on a panning, zooming camera.
+- **Referee View** (`referee_view/`): shows the referee's field of view from their position and body orientation, marks
+  what is blocked, and scores how credible a call is from angle of view and proximity.
 - **Stoppages** (`stoppage_detection/`): finds referee whistles in the audio and guesses what kind of stoppage each
   one is (foul, injury, ball out, period end, ...), with a labeling and training workflow to improve on the rules.
 
@@ -13,6 +15,7 @@ bundled YOLO model (`weights.pt`) to find players, goalkeepers, referees and the
 | Feature | Status | Where it stands |
 |---|---|---|
 | Active Play | In progress | Works end to end; scored on a synthetic clip and tested on real VEO footage. Ball detection on real footage is the weak spot (misses about two thirds of visible balls; white boots read as balls). Next: zoom-aware yard scale, fine-tune on labeled VEO frames. |
+| Referee View | In progress | View cone, blocked areas, top-down map and call credibility work on real VEO clips. Body orientation only (no head turn). The credibility curves are a starting point, not fitted to real decisions. |
 | Stoppages | In progress | Whistle detection and rule-based categories work; labeling, cue extraction and a match-grouped baseline trainer are in place. Categories are still rule-based guesses, not a model trained on real matches. |
 
 ## Repo layout
@@ -21,6 +24,8 @@ bundled YOLO model (`weights.pt`) to find players, goalkeepers, referees and the
 weights.pt              YOLO26m soccer fine-tune (Git LFS): 0 ball, 1 goalkeeper, 2 player, 3 referee
 requirements.txt        dependencies for both tools
 soccer_active_play/     Active Play package  (python -m soccer_active_play ...)
+referee_view/           Referee View package  (python -m referee_view ...)
+tests/                  checks for Referee View (python -m pytest tests)
 tools/                  synthetic test clip generator and scorer for Active Play; test_from_link.py + fetch_clip.py (test models on a Hudl/VEO link)
 stoppage_detection/     Stoppage scripts      (run from inside this folder)
 ```
@@ -173,6 +178,67 @@ python tools/fetch_clip.py "<hudl or veo link>" --start 25:40 --duration 60 -o c
 
 Hudl: schedule share links and vCloud embed links of free broadcasts; only the ~4 s stream pieces that
 cover the stretch are downloaded. VEO: shared match links through yt-dlp (`pip install -U yt-dlp`). ffmpeg must be on PATH.
+
+---
+
+## Referee View
+
+Finds the referee and the assistants, reads which way their bodies face, and shows what each could and could not see.
+
+```bash
+# 1. once per clip (slow). The body-pose model (yolo26m-pose.pt) is downloaded on first use
+python -m referee_view analyze match.mp4 --weights weights.pt -o match.refview.json.gz
+#    already ran Active Play on this video? add  --players-from match.analysis.json.gz  to skip finding the players again
+
+# 2. video with the view cone and a side panel: top-down map, ball status, call card at each whistle
+python -m referee_view render match.mp4 match.refview.json.gz -o match.refview.mp4 --csv view.csv
+
+# 3. credibility of calls: calls.csv plus a still of each
+python -m referee_view calls match.mp4 match.refview.json.gz                      # every whistle in the audio
+python -m referee_view calls match.mp4 match.refview.json.gz --at 12.4            # incident at 12.4 s, at the ball
+python -m referee_view calls match.mp4 match.refview.json.gz --at 12.4 --spot 910 455   # ... or at this pixel
+```
+
+Each official has one colour everywhere: referee blue, assistant 1 orange, assistant 2 purple. A light wash is ground they
+can see, dark ground with stripes is hidden from them behind somebody, and grey on the map is off camera, so nobody knows
+who stood there. Call credibility is about the referee; `view.csv` lists what each official could see of every player. `--fov` (default 120 degrees) and `--range` (default 40 yards) set the cone.
+
+### Credibility = angle of view + proximity
+
+| Part | 100 | 0 |
+|---|---|---|
+| Angle of view: incident against the centre of view | within 15 degrees | at the edge of the cone |
+| Proximity: referee to incident | within 11 yd (10 m) | from 44 yd (40 m) |
+
+The score is the square root of angle x proximity, so being close does not make up for looking the wrong way. It is the
+median over the second around the incident. A whistle's incident is taken as 1 second before it (`--whistle-lag`).
+**Line of sight** (seen / partly blocked / blocked) is shown next to the score and does not change it.
+
+The score says how good the view was, not whether the call was right. The curves are in `credibility.py`; they are a
+starting point. In a small study of 42 penalty situations in the Norwegian top league, decisions were correct in 83% of
+cases within 10 m, 64% at 10-20 m and 50% beyond 20 m, and in 86% with a clear sight of the incident against 27% with a
+poor one ([Johansen & Erikstad 2021](https://pmc.ncbi.nlm.nih.gov/articles/PMC7820113)).
+
+### How it works
+
+| Step | Approach (file) |
+|---|---|
+| Who is who | Referee boxes linked into paths; the one nearest the middle of the players is the referee, up to two others in the same kit are assistants (`pipeline.py`) |
+| Body orientation | Pose model on the referee: signed shoulder width gives towards / away; nose, knees and running direction give the side; smoothed over about 0.3 s (`orientation.py`) |
+| Yards and angles while zooming | Focal length measured from how the background shifts as the camera turns; one ground scale for the whole clip (`calibration.py`) |
+| Blocked areas | Every other person hides the ground behind them, as an upright cylinder (`visibility.py`) |
+
+### Known limits
+
+* **Body, not eyes**: a referee looking over their shoulder is shown as looking where the chest points.
+* The incident defaults to the ball. An airborne ball reads as further away; a ball far from everybody is ignored. When
+  the ball was missed, give `--spot`.
+* An assistant in a different kit colour from the referee is left out. Assistants on the camera's own touchline are rarely
+  in the picture.
+* People off camera or missed by the detector cast no shadow.
+* The whistle finder misses some whistles and can pick up other sounds; use `--at` for a known moment.
+* If the camera never turns, zoom cannot be measured and `--hfov` (default 70) is used.
+* `--player-height-m` sets the yard scale, as in Active Play.
 
 ---
 

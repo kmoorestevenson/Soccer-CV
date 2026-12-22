@@ -1,0 +1,100 @@
+"""Command line:  python -m referee_view {analyze,render,calls,run} ..."""
+from __future__ import annotations
+
+import argparse
+import os
+
+from soccer_active_play.cli import _add_detector_args, _detector
+
+from . import pipeline
+from .visibility import ViewConfig
+
+
+def _add_analyze_args(p):
+    _add_detector_args(p)
+    p.add_argument("--pose-weights", default="yolo26m-pose.pt",
+                   help="COCO body-pose model; the default is downloaded by ultralytics on first use")
+    p.add_argument("--players-from", help="reuse an Active Play analysis file of the same video (skips the slow detection; "
+                                          "its --hfov and --player-height-m are kept)")
+
+
+def _add_view_args(p):
+    p.add_argument("--fov", type=float, default=120.0, help="full angle of the view cone, degrees (default 120)")
+    p.add_argument("--range", type=float, default=40.0, help="length of the view cone, yards (default 40)")
+
+
+def _add_call_args(p):
+    p.add_argument("--at", type=float, nargs="+", help="incident time(s) in seconds (default: every whistle in the audio)")
+    p.add_argument("--whistle-lag", type=float, default=pipeline.WHISTLE_LAG_S,
+                   help="seconds between an incident and its whistle (default 1.0)")
+
+
+def _analyze(a, out):
+    from .orientation import PoseEstimator
+    return pipeline.analyze(a.video, out, None if a.players_from else _detector(a), PoseEstimator(a.pose_weights, a.device),
+                            a.players_from, a.hfov, a.player_height_m, a.max_frames)
+
+
+def _print(calls):
+    if not calls:
+        print("no whistles found: give the incident time with --at")
+    for c in calls:
+        head = f"{c['time_s']:7.2f} s  "
+        if c["credibility"] is None:
+            print(head + f"not scored: {c['reason']}")
+        else:
+            print(head + f"credibility {c['credibility']:3d}  (angle {c['angle_score']}, {c['angle_off_deg']} deg off centre; "
+                         f"proximity {c['proximity_score']}, {c['distance_yd']} yd)  line of sight: {c['line_of_sight']}")
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="referee_view")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("analyze", help="find the players and the referee's facing once; writes an analysis file")
+    p.add_argument("video"); p.add_argument("-o", "--out")
+    _add_analyze_args(p)
+
+    p = sub.add_parser("render", help="video with the view cone, the blocked areas and the top-down map")
+    p.add_argument("video"); p.add_argument("analysis"); p.add_argument("-o", "--out")
+    p.add_argument("--csv", help="write what the referee could see of every player, per frame")
+    _add_view_args(p); _add_call_args(p)
+
+    p = sub.add_parser("calls", help="credibility of calls, with a still image of each")
+    p.add_argument("video"); p.add_argument("analysis"); p.add_argument("-o", "--out", help="folder for calls.csv and stills")
+    p.add_argument("--spot", type=float, nargs=2, metavar=("X", "Y"),
+                   help="pixel position of the incident on the ground (default: the ball); needs one --at time")
+    _add_view_args(p); _add_call_args(p)
+
+    p = sub.add_parser("run", help="analyze + render")
+    p.add_argument("video"); p.add_argument("-o", "--out"); p.add_argument("--csv")
+    _add_analyze_args(p); _add_view_args(p); _add_call_args(p)
+
+    a = ap.parse_args(argv)
+    stem = os.path.splitext(a.video)[0]
+    if a.cmd == "analyze":
+        _analyze(a, a.out or stem + ".refview.json.gz")
+        return
+    cfg = ViewConfig(fov_deg=a.fov, range_yd=a.range)
+    if a.cmd == "run":
+        meta, frames = _analyze(a, stem + ".refview.json.gz")
+    else:
+        meta, frames = pipeline.load_view(a.analysis)
+    if a.cmd == "calls":
+        if a.spot and (not a.at or len(a.at) != 1):
+            ap.error("--spot needs exactly one --at time")
+        calls = pipeline.judge_calls(a.video, meta, frames, cfg, a.at, a.spot, a.whistle_lag)
+        folder = a.out or stem + ".calls"
+        for path in pipeline.call_images(a.video, meta, frames, calls, cfg, folder, a.spot):
+            print("still ->", path)
+        os.makedirs(folder, exist_ok=True)
+        pipeline.write_calls(os.path.join(folder, "calls.csv"), calls)
+        _print(calls)
+        return
+    calls = pipeline.judge_calls(a.video, meta, frames, cfg, a.at, None, a.whistle_lag)
+    pipeline.render(a.video, meta, frames, a.out or stem + ".refview.mp4", cfg, calls, a.csv)
+    _print(calls)
+
+
+if __name__ == "__main__":
+    main()
