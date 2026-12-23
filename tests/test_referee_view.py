@@ -8,9 +8,11 @@ import pytest
 from referee_view import orientation as ori
 from referee_view.calibration import TiltedGround, focal_pair, ground_scale
 from referee_view.credibility import credibility, proximity_score
+from referee_view.events import BOTH, STOPPAGE, WHISTLE, merge, play_stops, typical_speed
 from referee_view.field import (ATTACKING, DEFENSIVE, MIDDLE, ball_run, pitch_x, team_on_ball, third_lines,
                                 third_of)
-from referee_view.pipeline import covered, find_officials, judge_call, same_kit, view_state
+from referee_view.marking import Marker, load_marks, save_marks
+from referee_view.pipeline import (covered, find_officials, judge_call, judge_calls, moved, same_kit, view_state)
 from referee_view.visibility import (BLOCKED, HIDDEN, NOT_IN_VIEW, OUTSIDE, SEEN, VISIBLE, ViewConfig, classify,
                                      clear_fraction, status)
 
@@ -210,3 +212,61 @@ def test_ground_of_a_camera_looking_down():
         got = gm.to_ground(*pixel(X, high, Z))
         assert got == pytest.approx((X, Z), rel=0.01, abs=0.05)
         assert gm.from_ground(*got) == pytest.approx(pixel(X, high, Z), abs=0.5)
+
+
+def test_play_stops_when_players_go_from_running_to_walking():
+    speed = np.r_[np.full(60, 3.5), np.full(20, 1.5), np.full(40, 3.5), np.full(60, 1.4), np.full(30, 3.0)]
+    assert play_stops(speed, 30.0) == [pytest.approx(4.0)]           # the 0.7 s lull does not count
+    assert play_stops(np.full(90, 1.4), 30.0) == []                  # never was in play
+
+
+def test_speed_is_measured_on_the_pitch_not_in_the_picture():
+    meta, frames = match(ball=None)
+    frames = frames * 2
+    crowd = lambda dx: [[j, 600 + 80 * j + dx, 300, 630 + 80 * j + dx, 440, "player", 0] for j in range(6)]
+    still = [dict(f, players=crowd(0)) for f in frames]
+    running = [dict(f, players=crowd(4 * i)) for i, f in enumerate(frames)]
+    assert np.nanmax(typical_speed(meta, still)) == pytest.approx(0) and np.nanmin(typical_speed(meta, running)) > 1
+
+
+def test_a_stoppage_right_after_a_whistle_is_the_same_event():
+    got = merge([10.0, 30.0], [11.5, 20.0])
+    assert [(e["event"], e["event_s"]) for e in got] == [(BOTH, 10.0), (STOPPAGE, 20.0), (WHISTLE, 30.0)]
+    assert got[0]["look_s"] == 9.0
+
+
+def test_marking_with_keys_and_clicks(tmp_path):
+    path = str(tmp_path / "m.csv")
+    events = merge([5.0], [12.0, 20.0])
+    mk = Marker(events, [], 900, 30.0, on_ground=lambda f, x, y: y > 100, save=lambda m: save_marks(path, m))
+    assert mk.frame == 120                                           # 1 s before the whistle
+    mk.key("j"); mk.key("d")
+    assert mk.frame == 106
+    mk.click(50, 40)
+    assert mk.mark is None and mk.note                               # in the sky
+    mk.click(500, 600)
+    mk.click(510, 610)                                               # a second click moves the mark
+    mk.key("\r"); mk.key("x")
+    assert mk.i == 2 and not mk.done
+    mk.key("q")
+    saved = load_marks(path)
+    assert [(m["event"], m["spot"], m["no_call"]) for m in saved] == [(WHISTLE, (510, 610), False), (STOPPAGE, None, True)]
+    assert saved[0]["time_s"] == pytest.approx(106 / 30, abs=0.001)
+    assert Marker(events, saved, 900, 30.0).i == 2                   # carries on where it was left
+
+
+def test_marks_replace_the_ball_and_stoppages_need_one():
+    meta, frames = match(ball=[960, 450, 0])
+    events = [{"event": WHISTLE, "event_s": 0.8, "look_s": 0}, {"event": STOPPAGE, "event_s": 0.3, "look_s": 0}]
+    call, = judge_calls(meta, frames, CFG, lag=0.3, events=events)
+    assert call["event"] == WHISTLE and "assumed" in call["incident"] and call["credibility"] > 80
+    mark = {"event": WHISTLE, "event_s": 0.8, "time_s": 0.5, "spot": (960, 1000), "no_call": False}
+    call, = judge_calls(meta, frames, CFG, events=events, marks=[mark])
+    assert call["incident"] == "marked" and call["credibility"] == 0
+    assert judge_calls(meta, frames, CFG, events=events, marks=[dict(mark, spot=None, time_s=None, no_call=True)]) == []
+
+
+def test_a_marked_place_follows_the_camera():
+    meta, frames = match(ball=None)
+    frames = [dict(f, cam=[1, 0, 5.0 * i, 0, 1, 0]) for i, f in enumerate(frames)]
+    assert moved(frames, 0, 10, (500, 600)) == pytest.approx([450, 600])

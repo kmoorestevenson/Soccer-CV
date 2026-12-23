@@ -190,11 +190,14 @@ Finds the referee and the assistants, reads which way their bodies face, and sho
 python -m referee_view analyze match.mp4 --weights weights.pt -o match.refview.json.gz
 #    already ran Active Play on this video? add  --players-from match.analysis.json.gz  to skip finding the players again
 
-# 2. video with the view cone and a side panel: top-down map, ball status, call card at each whistle
+# 2. click where each incident happened (optional, needs a screen). Saved to match.marks.csv
+python -m referee_view mark match.mp4 match.refview.json.gz
+
+# 3. video with the view cone and a side panel: top-down map, ball status, call card at each call
 python -m referee_view render match.mp4 match.refview.json.gz -o match.refview.mp4 --csv view.csv
 
-# 3. credibility of calls: calls.csv plus a still of each
-python -m referee_view calls match.mp4 match.refview.json.gz                      # every whistle in the audio
+# 4. credibility of calls: calls.csv plus a still of each
+python -m referee_view calls match.mp4 match.refview.json.gz                      # your marks, plus whistles you have not looked at
 python -m referee_view calls match.mp4 match.refview.json.gz --at 12.4            # incident at 12.4 s, at the ball
 python -m referee_view calls match.mp4 match.refview.json.gz --at 12.4 --spot 910 455   # ... or at this pixel
 ```
@@ -202,6 +205,18 @@ python -m referee_view calls match.mp4 match.refview.json.gz --at 12.4 --spot 91
 Each official has one colour everywhere: referee blue, assistant 1 orange, assistant 2 purple. A light wash is ground they
 can see, dark ground with stripes is hidden from them behind somebody, and grey on the map is off camera, so nobody knows
 who stood there. Call credibility is about the referee; `view.csv` lists what each official could see of every player. `--fov` (default 120 degrees) and `--range` (default 40 yards) set the cone.
+
+### Marking the incident
+
+A call can be for something off the ball, or away from where the ball ends up. `mark` opens the video just before every
+whistle and every stoppage. Step to the moment (`a` / `d` one frame, `j` / `l` half a second, space plays) and click the
+ground where it happened; click again to move the mark. Enter goes to the next one, `b` back, `x` means no call here, `q`
+quits. Every click is saved, and the next run starts at the first one you have not done. `--at 12.4` adds a stop at a
+moment the tool did not find.
+
+`calls` and `render` pick up `<video>.marks.csv` by themselves (or `--marks FILE`). A whistle you have not looked at is
+scored at the ball, and the card says "assumed at the ball". A stoppage is scored only when you mark it, because many
+stoppages are not the referee's call.
 
 ### Credibility of a call
 
@@ -223,8 +238,8 @@ being close does not make up for looking the wrong way.
 Thirds are seen from the team on the ball. Defensive pressure is not part of the score for now: it needs a more reliable
 ball detection.
 
-Angle, distance and line of sight are medians over the second around the incident. A whistle's incident is taken
-as 1 second before it (`--whistle-lag`). What the tool cannot read is said in the output, and you can fill it in:
+Angle, distance and line of sight are medians over the second around the incident. Without a mark, a whistle's
+incident is taken as 1 second before it (`--whistle-lag`). What the tool cannot read is said in the output, and you can fill it in:
 `--attack left|right` (way the team on the ball attacks, as seen in the video), `--third attacking|middle|defensive`, and
 `--pitch-length` (default 110 yd).
 
@@ -242,13 +257,14 @@ poor one ([Johansen & Erikstad 2021](https://pmc.ncbi.nlm.nih.gov/articles/PMC78
 | Yards and angles while zooming | Focal length measured from how the background shifts as the camera turns; one ground scale for the whole clip, corrected for the camera looking down (`calibration.py`) |
 | Thirds | The halfway line is the white line running straight away from the camera with the centre circle on it; the measured pan carries it to every frame (`field.py`) |
 | Which way the attack goes | The team clearly nearest the ball attacks away from the goal it defends (the side its players stand on). In a duel, the way the ball travelled over the last 3 seconds decides (`field.py`) |
+| Whistles and stoppages | Whistles from the audio; play stops when the typical player goes from running to walking for a second. A stoppage within 3 seconds after a whistle belongs to it (`events.py`) |
 | Blocked areas | Every other person hides the ground behind them, as an upright cylinder (`visibility.py`) |
 
 ### Known limits
 
 * **Body, not eyes**: a referee looking over their shoulder is shown as looking where the chest points.
-* The incident defaults to the ball. An airborne ball reads as further away; a ball far from everybody is ignored. When
-  the ball was missed, give `--spot`.
+* Without a mark the incident defaults to the ball. An airborne ball reads as further away; a ball far from everybody is ignored. When
+  the ball was missed, use `mark` or `--spot`.
 * An assistant in a different kit colour from the referee is left out. Assistants on the camera's own touchline are rarely
   in the picture.
 * People off camera or missed by the detector cast no shadow.
@@ -256,6 +272,7 @@ poor one ([Johansen & Erikstad 2021](https://pmc.ncbi.nlm.nih.gov/articles/PMC78
   Without them the call is scored as the middle third and says so.
 * The way of the attack can be read wrongly, for instance after a long ball backwards. Check the card, use `--attack`.
 * The whistle finder misses some whistles and can pick up other sounds; use `--at` for a known moment.
+* Stoppages have only been tried on three short clips. Play that goes on at walking pace also looks like a stoppage.
 * If the camera never turns, zoom cannot be measured and `--hfov` (default 70) is used.
 * `--player-height-m` sets the yard scale, as in Active Play.
 

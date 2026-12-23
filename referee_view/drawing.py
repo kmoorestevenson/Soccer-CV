@@ -138,7 +138,7 @@ def _panel(st, cfg, call, w, h):
     y += int(34 * u)
     if st is not None and "REF" in st["officials"]:
         s = st["officials"]["REF"]["spot"]
-        _text(p, "Ball for the referee", pad, y, 0.50 * u, GREY)
+        _text(p, "Marked incident for the referee" if st["marked"] else "Ball for the referee", pad, y, 0.50 * u, GREY)
         if s is None:
             _text(p, "ball not found", pad, y + 26 * u, 0.62 * u)
         else:
@@ -155,7 +155,9 @@ def _call_card(p, call, x, y, u):
     _text(p, f"{call['credibility']} / 100", x + 220 * u, y + 40 * u, 0.95 * u, COL_OFFICIAL["REF"], 2)
     los = call["line_of_sight"]
     clear = "outside view" if los == NOT_IN_VIEW else f"{los}, {call['clear_pct']}%"
+    marked = call["incident"] == "marked"
     for i, (name, value, note, col) in enumerate([
+            ("Incident", "", "marked by hand" if marked else "assumed at the ball", COL_SPOT if marked else COL_LABEL[PARTLY]),
             ("Angle of view", f"{call['angle_score']}", f"{call['angle_off_deg']} deg off centre", COL_SPOT),
             ("Proximity", f"{call['proximity_score']}", f"{call['distance_yd']:.0f} yd away", COL_SPOT),
             ("  third", "", call["third"] or "not known", COL_SPOT),
@@ -167,8 +169,8 @@ def _call_card(p, call, x, y, u):
         _text(p, note, x + 205 * u, yy, 0.52 * u, col)
 
 
-def draw_frame(img, st, cfg, call=None):
-    """Annotated copy of one frame with the side panel. st: pipeline.view_state(...) or None."""
+def draw_frame(img, st, cfg, call=None, tag=None):
+    """Annotated copy of one frame with the side panel. st: pipeline.view_state(...) or None. tag: a whistle or stoppage."""
     if st is not None:
         _overlay_on_pitch(img, st, cfg)
         for line in st["thirds"]:
@@ -187,5 +189,10 @@ def draw_frame(img, st, cfg, call=None):
         if spot:
             cv2.circle(img, tuple(int(c) for c in spot["px"]), 11, COL_SPOT, 2, cv2.LINE_AA)
     H, W = img.shape[:2]
+    if tag:
+        s = H / 1080
+        (tw, th), _ = cv2.getTextSize(tag.upper(), FONT, 1.2 * s, 2)
+        cv2.rectangle(img, (int(24 * s), int(24 * s)), (int(56 * s) + tw, int(56 * s) + th), COL_LABEL[PARTLY], -1)
+        _text(img, tag.upper(), 40 * s, 40 * s + th, 1.2 * s, (0, 0, 0), 2)
     w, h = frame_size(W, H)
     return np.hstack([img[:h], _panel(st, cfg, call, w - W, h)])
