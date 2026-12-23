@@ -1,10 +1,12 @@
-"""Zoom and horizon for every frame, so that distances and directions on the pitch hold while the camera zooms.
+"""Zoom, horizon and pan for every frame, so that distances and directions on the pitch hold while the camera zooms.
 
 Focal length: a camera that turns on the spot moves the background by a homography that depends only on the rotation and
 the focal lengths, so frames a fraction of a second apart give the focal length with no pitch markings needed.
 
 Ground scale: with a camera at a fixed height, person height = k * (foot row - horizon row) with the same k in the whole
 clip. Fitting one k and a horizon per frame is far steadier than fitting both per frame.
+
+Pan: the same rotations, added up, say which way the camera points compared with the first frame.
 """
 from __future__ import annotations
 
@@ -13,9 +15,32 @@ import numpy as np
 from scipy.ndimage import gaussian_filter1d
 from scipy.optimize import least_squares
 
+from soccer_active_play.camera import apply
+from soccer_active_play.ground import GroundModel
 from soccer_active_play.pipeline import Progress, open_video
 
 MIN_MATCHES, MAX_REL_SD = 40, 0.015
+
+
+class TiltedGround(GroundModel):
+    """GroundModel that also accounts for the camera looking down, known from the horizon row and the focal length."""
+
+    def __init__(self, meta, rec):
+        super().__init__(meta["W"], meta["H"], meta["hfov"], meta["player_height_m"], k=rec["gp"][0], y0=rec["gp"][1])
+        if rec.get("fl"):  # measured zoom of this frame instead of the assumed --hfov
+            self.f = rec["fl"]
+        self.tan = (self.H / 2 - self.y0) / self.f
+        self.cos = 1 / np.hypot(1, self.tan)
+
+    def to_ground(self, x, y):
+        """Pixel(s) on the pitch -> (X right, Z away) in yards from the camera. Scalars or arrays."""
+        h = np.maximum(self.k * (np.asarray(y, float) - self.y0), 2.0)
+        X, Z = (x - self.cx) * self.Hp / (h * self.cos), (self.f - (y - self.H / 2) * self.tan) * self.Hp / h
+        return (float(X), float(Z)) if np.ndim(X) == 0 else (X, Z)
+
+    def from_ground(self, X, Z):
+        q = self.f * (1 + self.tan ** 2) / np.maximum(np.maximum(Z, 0.5) * self.k / self.Hp + self.tan, 1e-3)
+        return self.cx + X * self.k * q * self.cos / self.Hp, self.y0 + q
 
 
 def _features(sift, frame, boxes):
@@ -32,7 +57,7 @@ def _features(sift, frame, boxes):
 def focal_pair(p, q):
     """Focal lengths of two views of a rotating camera from matched points relative to the image centre.
 
-    Returns (f_p, f_q, relative standard error of f_p) or None.
+    Returns (f_p, f_q, relative standard error of f_p, rotation matrix from view p to view q).
     """
     def residuals(v):
         r = np.c_[p / np.exp(v[0]), np.ones(len(p))] @ cv2.Rodrigues(v[2:])[0].T
@@ -45,7 +70,7 @@ def focal_pair(p, q):
         if best is None or s.cost < best.cost:
             best = s
     cov = np.linalg.pinv(best.jac.T @ best.jac) * 2 * best.cost / len(p)
-    return float(np.exp(best.x[0])), float(np.exp(best.x[1])), float(np.sqrt(cov[0, 0]))
+    return float(np.exp(best.x[0])), float(np.exp(best.x[1])), float(np.sqrt(cov[0, 0])), cv2.Rodrigues(best.x[2:])[0]
 
 
 def _match(A, B, size):
@@ -64,12 +89,17 @@ def _match(A, B, size):
     return p[inl.ravel() == 1] - c, q[inl.ravel() == 1] - c
 
 
-def focal_lengths(video, frames, fps, quiet=False):
-    """Focal length in pixels for every frame, or None when the camera never moves enough to tell."""
-    step = max(int(round(fps / 3)), 1)
+def sample_step(fps):
+    return max(int(round(fps / 3)), 1)
+
+
+def rotations(video, frames, fps, quiet=False):
+    """(focal length in pixels for every frame or None when the camera never turns enough to tell,
+    [(i, j, rotation matrix from frame i to frame j)] for neighbouring sampled frames)."""
+    step = sample_step(fps)
     cap, _, W, H = open_video(video)
     sift = cv2.SIFT_create(3000)
-    est, recent = {}, []
+    est, recent, turns = {}, [], []
     bar = Progress(len(frames), "zoom", quiet=quiet)
     for i, rec in enumerate(frames):
         if not cap.grab():
@@ -81,23 +111,45 @@ def focal_lengths(video, frames, fps, quiet=False):
             pts = _match(old, cur, (W, H))
             if pts is None:
                 continue
-            fj, fi, sd = focal_pair(*pts)
+            fj, fi, sd, R = focal_pair(*pts)
             if sd < MAX_REL_SD and 0.4 * W < min(fi, fj) and max(fi, fj) < 8 * W:
                 est.setdefault(j, []).append(fj)
                 est.setdefault(i, []).append(fi)
+                turns.append((j, i, R))
         recent = (recent + [(i, cur)])[-2:]
         bar.update(i)
     bar.close()
     cap.release()
     if not est:
-        return None
+        return None, turns
     idx = np.array(sorted(est))
     logf = np.log([np.median(est[i]) for i in idx])
     if len(idx) >= 5:  # drop estimates that jump away from their neighbours
         med = np.array([np.median(logf[max(k - 2, 0):k + 3]) for k in range(len(idx))])
         keep = np.abs(logf - med) < 0.08
         idx, logf = idx[keep], logf[keep]
-    return np.exp(np.interp(np.arange(len(frames)), idx, logf))
+    return np.exp(np.interp(np.arange(len(frames)), idx, logf)), turns
+
+
+def pan_angles(meta, frames, turns, step):
+    """Direction the camera points in every frame, radians to the right of frame 0."""
+    tilt = [np.arctan2(meta["H"] / 2 - rec["gp"][1], rec.get("fl") or meta["W"]) if rec["gp"] else 0.0 for rec in frames]
+    links = {}
+    for i, j, R in turns:
+        x, y, z = R.T[:, 2]  # where frame j looks, seen from frame i
+        links.setdefault(j, {})[i] = np.arctan2(x, z * np.cos(tilt[i]) - y * np.sin(tilt[i]))
+    idx = list(range(0, len(frames), step))
+    pan = {0: 0.0}
+    for j in idx[1:]:
+        known = [pan[i] + d for i, d in links.get(j, {}).items() if i in pan]
+        if not known:  # no measured rotation: use the sideways shift of the picture
+            i = j - step
+            A, B = (np.vstack([np.reshape(frames[n]["cam"], (2, 3)), [0, 0, 1]]) for n in (i, j))
+            c = (meta["W"] / 2, meta["H"] / 2)
+            shift = apply(np.linalg.inv(A) @ B, [c])[0][0] - c[0]
+            known = [pan[i] + np.arctan2(shift, (frames[i].get("fl") or meta["W"]) / np.cos(tilt[i]))]
+        pan[j] = float(np.mean(known))
+    return np.interp(np.arange(len(frames)), idx, [pan[i] for i in idx])
 
 
 def ground_scale(frames, W, H):
@@ -123,12 +175,14 @@ def ground_scale(frames, W, H):
 
 
 def calibrate(video, meta, frames, quiet=False):
-    """Replace the per-frame ground fit in `frames` and add the focal length ('fl'). Returns True if zoom was measured."""
+    """Replace the per-frame ground fit in `frames` and add the focal length ('fl') and the pan angle ('pan'). Returns True if zoom was measured."""
     g = ground_scale(frames, meta["W"], meta["H"])
     if g is not None:
         for rec, y0 in zip(frames, g[1]):
             rec["gp"] = [round(g[0], 5), round(float(y0), 2)]
-    fl = focal_lengths(video, frames, meta["fps"], quiet)
+    fl, turns = rotations(video, frames, meta["fps"], quiet)
     for i, rec in enumerate(frames):
         rec["fl"] = None if fl is None else round(float(fl[i]), 1)
+    for rec, a in zip(frames, pan_angles(meta, frames, turns, sample_step(meta["fps"]))):
+        rec["pan"] = round(float(a), 5)
     return fl is not None

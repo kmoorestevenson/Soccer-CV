@@ -7,7 +7,10 @@ import os
 from soccer_active_play.cli import _add_detector_args, _detector
 
 from . import pipeline
+from .field import ATTACKING, DEFENSIVE, MIDDLE
 from .visibility import ViewConfig
+
+THIRDS = {"attacking": ATTACKING, "middle": MIDDLE, "defensive": DEFENSIVE}
 
 
 def _add_analyze_args(p):
@@ -19,11 +22,16 @@ def _add_analyze_args(p):
 
 
 def _add_view_args(p):
+    p.add_argument("--pitch-length", type=float, default=110.0, help="goal line to goal line, yards (default 110)")
     p.add_argument("--fov", type=float, default=120.0, help="full angle of the view cone, degrees (default 120)")
     p.add_argument("--range", type=float, default=40.0, help="length of the view cone, yards (default 40)")
 
 
 def _add_call_args(p):
+    p.add_argument("--attack", choices=["left", "right"],
+                   help="way the team on the ball attacks, as seen in the video (default: worked out from the teams)")
+    p.add_argument("--third", choices=list(THIRDS), help="third of the pitch, seen from the team on the ball "
+                                                         "(default: worked out from the halfway line)")
     p.add_argument("--at", type=float, nargs="+", help="incident time(s) in seconds (default: every whistle in the audio)")
     p.add_argument("--whistle-lag", type=float, default=pipeline.WHISTLE_LAG_S,
                    help="seconds between an incident and its whistle (default 1.0)")
@@ -44,7 +52,11 @@ def _print(calls):
             print(head + f"not scored: {c['reason']}")
         else:
             print(head + f"credibility {c['credibility']:3d}  (angle {c['angle_score']}, {c['angle_off_deg']} deg off centre; "
-                         f"proximity {c['proximity_score']}, {c['distance_yd']} yd)  line of sight: {c['line_of_sight']}")
+                         f"proximity {c['proximity_score']}, {c['distance_yd']} yd, {c['third'] or 'third not known'}, "
+                         f"pressure {c['pressure_level'] or 'not known'}; "
+                         f"line of sight {c['line_of_sight']}, x{c['sight_factor']})")
+            if c["reason"]:
+                print(" " * 11 + c["reason"])
 
 
 def main(argv=None):
@@ -75,7 +87,8 @@ def main(argv=None):
     if a.cmd == "analyze":
         _analyze(a, a.out or stem + ".refview.json.gz")
         return
-    cfg = ViewConfig(fov_deg=a.fov, range_yd=a.range)
+    cfg = ViewConfig(fov_deg=a.fov, range_yd=a.range, pitch_length_yd=a.pitch_length)
+    third = THIRDS.get(a.third)
     if a.cmd == "run":
         meta, frames = _analyze(a, stem + ".refview.json.gz")
     else:
@@ -83,7 +96,7 @@ def main(argv=None):
     if a.cmd == "calls":
         if a.spot and (not a.at or len(a.at) != 1):
             ap.error("--spot needs exactly one --at time")
-        calls = pipeline.judge_calls(a.video, meta, frames, cfg, a.at, a.spot, a.whistle_lag)
+        calls = pipeline.judge_calls(a.video, meta, frames, cfg, a.at, a.spot, a.whistle_lag, a.attack, third)
         folder = a.out or stem + ".calls"
         for path in pipeline.call_images(a.video, meta, frames, calls, cfg, folder, a.spot):
             print("still ->", path)
@@ -91,7 +104,7 @@ def main(argv=None):
         pipeline.write_calls(os.path.join(folder, "calls.csv"), calls)
         _print(calls)
         return
-    calls = pipeline.judge_calls(a.video, meta, frames, cfg, a.at, None, a.whistle_lag)
+    calls = pipeline.judge_calls(a.video, meta, frames, cfg, a.at, None, a.whistle_lag, a.attack, third)
     pipeline.render(a.video, meta, frames, a.out or stem + ".refview.mp4", cfg, calls, a.csv)
     _print(calls)
 

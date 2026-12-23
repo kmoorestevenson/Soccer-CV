@@ -203,18 +203,32 @@ Each official has one colour everywhere: referee blue, assistant 1 orange, assis
 can see, dark ground with stripes is hidden from them behind somebody, and grey on the map is off camera, so nobody knows
 who stood there. Call credibility is about the referee; `view.csv` lists what each official could see of every player. `--fov` (default 120 degrees) and `--range` (default 40 yards) set the cone.
 
-### Credibility = angle of view + proximity
+### Credibility of a call
 
-| Part | 100 | 0 |
+`credibility = angle^0.6 x proximity^0.4 x line of sight`, 0 to 100. Angle is the biggest part. The parts multiply, so
+being close does not make up for looking the wrong way.
+
+| Part | How it is scored |
+|---|---|
+| Angle of view | 100 within 15 degrees of the centre of view, 0 at the edge of the cone |
+| Proximity | How close the referee was against how close they should be, which depends on the third and the pressure (below) |
+| Line of sight | x1 with a clear view, down to x0.3 when the incident was completely hidden |
+
+| Ball is in the | Proximity 100 within | Proximity 0 from |
 |---|---|---|
-| Angle of view: incident against the centre of view | within 15 degrees | at the edge of the cone |
-| Proximity: referee to incident | within 11 yd (10 m) | from 44 yd (40 m) |
+| attacking third | 8 yd | 30 yd |
+| middle third | 12 yd | 40 yd |
+| defensive third | 16 yd | 50 yd |
 
-The score is the square root of angle x proximity, so being close does not make up for looking the wrong way. It is the
-median over the second around the incident. A whistle's incident is taken as 1 second before it (`--whistle-lag`).
-**Line of sight** (seen / partly blocked / blocked) is shown next to the score and does not change it.
+Thirds are seen from the team on the ball. **Defensive pressure** makes both distances up to 30% shorter: every defender
+within 6 yd of the ball adds to it, more the closer they are.
 
-The score says how good the view was, not whether the call was right. The curves are in `credibility.py`; they are a
+Angle, distance, line of sight and pressure are medians over the second around the incident. A whistle's incident is taken
+as 1 second before it (`--whistle-lag`). What the tool cannot read is said in the output, and you can fill it in:
+`--attack left|right` (way the team on the ball attacks, as seen in the video), `--third attacking|middle|defensive`, and
+`--pitch-length` (default 110 yd).
+
+The score says how good the view was, not whether the call was right. All numbers are in `credibility.py` and are a
 starting point. In a small study of 42 penalty situations in the Norwegian top league, decisions were correct in 83% of
 cases within 10 m, 64% at 10-20 m and 50% beyond 20 m, and in 86% with a clear sight of the incident against 27% with a
 poor one ([Johansen & Erikstad 2021](https://pmc.ncbi.nlm.nih.gov/articles/PMC7820113)).
@@ -225,7 +239,9 @@ poor one ([Johansen & Erikstad 2021](https://pmc.ncbi.nlm.nih.gov/articles/PMC78
 |---|---|
 | Who is who | Referee boxes linked into paths; the one nearest the middle of the players is the referee, up to two others in the same kit are assistants (`pipeline.py`) |
 | Body orientation | Pose model on the referee: signed shoulder width gives towards / away; nose, knees and running direction give the side; smoothed over about 0.3 s (`orientation.py`) |
-| Yards and angles while zooming | Focal length measured from how the background shifts as the camera turns; one ground scale for the whole clip (`calibration.py`) |
+| Yards and angles while zooming | Focal length measured from how the background shifts as the camera turns; one ground scale for the whole clip, corrected for the camera looking down (`calibration.py`) |
+| Thirds | The halfway line is the white line running straight away from the camera with the centre circle on it; the measured pan carries it to every frame (`field.py`) |
+| Which way the attack goes | The team clearly nearest the ball attacks away from the goal it defends (the side its players stand on). In a duel, the way the ball travelled over the last 3 seconds decides (`field.py`) |
 | Blocked areas | Every other person hides the ground behind them, as an upright cylinder (`visibility.py`) |
 
 ### Known limits
@@ -236,6 +252,9 @@ poor one ([Johansen & Erikstad 2021](https://pmc.ncbi.nlm.nih.gov/articles/PMC78
 * An assistant in a different kit colour from the referee is left out. Assistants on the camera's own touchline are rarely
   in the picture.
 * People off camera or missed by the detector cast no shadow.
+* Thirds need the halfway line and part of the centre circle in the clip at least once, and a camera by the halfway line.
+  Without them the call is scored as the middle third and says so.
+* The way of the attack can be read wrongly, for instance after a long ball backwards. Check the card, use `--attack`.
 * The whistle finder misses some whistles and can pick up other sounds; use `--at` for a known moment.
 * If the camera never turns, zoom cannot be measured and `--hfov` (default 70) is used.
 * `--player-height-m` sets the yard scale, as in Active Play.

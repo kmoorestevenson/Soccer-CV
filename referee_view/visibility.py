@@ -18,6 +18,7 @@ SEEN, PARTLY, HIDDEN, NOT_IN_VIEW = "seen", "partly blocked", "blocked", "outsid
 class ViewConfig:
     fov_deg: float = 120.0        # full cone: the part both eyes cover
     range_yd: float = 40.0        # how far the map is drawn
+    pitch_length_yd: float = 110.0  # goal line to goal line, for the thirds
     body_radius_yd: float = 0.30  # half shoulder width of a blocking person
     min_block_yd: float = 0.6     # nearer "people" are duplicate boxes of the referee
 
