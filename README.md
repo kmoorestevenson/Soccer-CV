@@ -16,7 +16,7 @@ bundled YOLO model (`weights.pt`) to find players, goalkeepers, referees and the
 |---|---|---|
 | Active Play | In progress | Works end to end; scored on a synthetic clip and tested on real VEO footage. Ball detection on real footage is the weak spot (misses about two thirds of visible balls; white boots read as balls). Next: zoom-aware yard scale, fine-tune on labeled VEO frames. |
 | Referee View | In progress | View cone, blocked areas, top-down map and call credibility (angle, proximity by third, line of sight) work on real VEO clips; incidents can be marked by hand at each whistle. Body orientation only (no head turn). The score is a starting point, not fitted to real decisions. Later, once the ball is found reliably: defensive pressure, and stoppages other than whistles. |
-| Stoppages | In progress | A stoppage is the referee's whistle for now. Whistle detection finds every clear whistle in the 21 project clips (Foul-42 has none); rule-based categories work; labeling, cue extraction and a match-grouped baseline trainer are in place. Categories are still rule-based guesses, not a model trained on real matches. |
+| Stoppages | In progress | A stoppage is the referee's whistle for now. Whistle detection finds every clear whistle in the 21 project clips (Foul-42 has none); **the Acme Tornado 635 still needs testing**; rule-based categories work; labeling, cue extraction and a match-grouped baseline trainer are in place. Categories are still rule-based guesses, not a model trained on real matches. |
 
 ## Repo layout
 
@@ -363,7 +363,7 @@ Whistles referees normally use, against that 2500-4400 Hz band:
 |---|---|---|
 | Molten Valkeen, Molten Dolfin F | [3670 + 4150 Hz](https://shop.moltensports.jp/products/ra0030-k) (maker's figure for the Valkeen; [retailer's](https://allzweck.de/en/products/molten-dolfin-f-referee-whistle) for the Dolfin F) | Yes |
 | Fox 40 Classic, Fox 40 Fuziun CMG | No reliable published tones | Unconfirmed: needs a recording |
-| Acme Tornado 635 | One retailer says [1900-3200 Hz](https://www.kiam-harmony.net/tornado-no-635-schiedsrichterpfeife.html) | Unconfirmed, may be too low: needs a recording |
+| Acme Tornado 635 | One retailer says [1900-3200 Hz](https://www.kiam-harmony.net/tornado-no-635-schiedsrichterpfeife.html) | **Still needs testing** on a recording: may be too low |
 
 `--fmin 1900` covers the whole Tornado range, but on 45 minutes of match audio it added 12 false alarms.
 
