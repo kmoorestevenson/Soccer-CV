@@ -15,7 +15,7 @@ bundled YOLO model (`weights.pt`) to find players, goalkeepers, referees and the
 | Feature | Status | Where it stands |
 |---|---|---|
 | Active Play | In progress | Works end to end; scored on a synthetic clip and tested on real VEO footage. Ball detection on real footage is the weak spot (misses about two thirds of visible balls; white boots read as balls). Next: zoom-aware yard scale, fine-tune on labeled VEO frames. |
-| Referee View | In progress | View cone, blocked areas, top-down map and call credibility work on real VEO clips. Body orientation only (no head turn). The credibility curves are a starting point, not fitted to real decisions. |
+| Referee View | In progress | View cone, blocked areas, top-down map and call credibility (angle, proximity by third, line of sight) work on real VEO clips; incidents can be marked by hand at each whistle. Body orientation only (no head turn). The score is a starting point, not fitted to real decisions. Later, once the ball is found reliably: defensive pressure, and stoppages other than whistles. |
 | Stoppages | In progress | Whistle detection and rule-based categories work; labeling, cue extraction and a match-grouped baseline trainer are in place. Categories are still rule-based guesses, not a model trained on real matches. |
 
 ## Repo layout
