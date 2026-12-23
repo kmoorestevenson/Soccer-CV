@@ -7,9 +7,9 @@
                  seen from the team on the ball, and on the defensive pressure:
 
                                     100 within    0 from
-                   attacking third     8 yd        30 yd
-                   middle third       12 yd        40 yd
-                   defensive third    16 yd        50 yd
+                   attacking third    18 yd        40 yd
+                   middle third       22 yd        50 yd
+                   defensive third    26 yd        60 yd
 
                  Full pressure makes both distances 30% shorter.
   line of sight  1 with a clear view, down to 0.3 when the incident was completely hidden. In Johansen & Erikstad (2021)
@@ -27,7 +27,7 @@ from .field import ATTACKING, DEFENSIVE, MIDDLE
 
 ANGLE_WEIGHT = 0.6
 FULL_ANGLE_DEG = 15.0
-DISTANCES_YD = {ATTACKING: (8.0, 30.0), MIDDLE: (12.0, 40.0), DEFENSIVE: (16.0, 50.0)}  # full score within, zero from
+DISTANCES_YD = {ATTACKING: (18.0, 40.0), MIDDLE: (22.0, 50.0), DEFENSIVE: (26.0, 60.0)}  # full score within, zero from
 PRESSURE_SHRINK = 0.3
 HIDDEN_FACTOR = 0.3
 

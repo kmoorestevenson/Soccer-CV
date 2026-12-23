@@ -216,9 +216,9 @@ being close does not make up for looking the wrong way.
 
 | Ball is in the | Proximity 100 within | Proximity 0 from |
 |---|---|---|
-| attacking third | 8 yd | 30 yd |
-| middle third | 12 yd | 40 yd |
-| defensive third | 16 yd | 50 yd |
+| attacking third | 18 yd | 40 yd |
+| middle third | 22 yd | 50 yd |
+| defensive third | 26 yd | 60 yd |
 
 Thirds are seen from the team on the ball. **Defensive pressure** makes both distances up to 30% shorter: every defender
 within 6 yd of the ball adds to it, more the closer they are.

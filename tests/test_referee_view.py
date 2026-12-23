@@ -93,9 +93,10 @@ def test_credibility_parts():
 
 
 def test_proximity_is_strictest_in_the_attacking_third_and_under_pressure():
-    a, m, d = (proximity_score(20, third) for third in (ATTACKING, MIDDLE, DEFENSIVE))
+    a, m, d = (proximity_score(30, third) for third in (ATTACKING, MIDDLE, DEFENSIVE))
     assert a < m < d
-    assert proximity_score(20, MIDDLE, pressure=1.0) < proximity_score(20, MIDDLE, pressure=0.3) < m
+    assert proximity_score(18, ATTACKING) == 100 > proximity_score(19, ATTACKING)
+    assert proximity_score(30, MIDDLE, pressure=1.0) < proximity_score(30, MIDDLE, pressure=0.3) < m
 
 
 def test_thirds_follow_the_attack():
