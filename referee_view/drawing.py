@@ -170,7 +170,7 @@ def _call_card(p, call, x, y, u):
 
 
 def draw_frame(img, st, cfg, call=None, tag=None):
-    """Annotated copy of one frame with the side panel. st: pipeline.view_state(...) or None. tag: a whistle or stoppage."""
+    """Annotated copy of one frame with the side panel. st: pipeline.view_state(...) or None. tag: shown in the corner, e.g. whistle."""
     if st is not None:
         _overlay_on_pitch(img, st, cfg)
         for line in st["thirds"]:

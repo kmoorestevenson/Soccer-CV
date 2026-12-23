@@ -1,4 +1,4 @@
-"""Click where an incident happened. The window stops just before every whistle and stoppage.
+"""Click where an incident happened. The window stops just before every whistle.
 
 The place of a call is not always the ball: the foul can be off the ball, or the ball can have rolled on before the whistle.
 Marks go to a small CSV as soon as they are made, so you can quit at any time and carry on later.

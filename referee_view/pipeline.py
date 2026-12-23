@@ -34,7 +34,7 @@ OFFICIALS = ("REF", "AR1", "AR2")
 MIN_ASSISTANT_S = 0.8   # an assistant has to be found for at least this long
 MAX_RUN_YD_S = 8.0
 CARD_S = 3.0            # how long the call card stays on screen
-TAG_S = 1.5             # ... and the tag of a whistle or stoppage
+TAG_S = 1.5             # ... and the tag of a whistle
 POSSESSION_S = 3.0      # possession and the way of the attack are read over this long before the incident
 CALL_WINDOW_S = 0.5     # a call is judged on the frames this close to the incident
 
@@ -356,6 +356,12 @@ def whistle_times(video):
     return [e["start"] for e in detect_whistles(extract_audio(video, 16000), 16000)]
 
 
+def find_events(video, meta, frames, lag=WHISTLE_LAG_S):
+    """The stoppages: for now, every whistle in the audio. look_s: about when the incident was."""
+    return [{"event": "whistle", "event_s": round(w, 2), "look_s": max(w - lag, 0.0)}
+            for w in whistle_times(video) if w < len(frames) / meta["fps"]]
+
+
 def read_attack(meta, frames, first, last, spots_px):
     """Way the team on the ball attacks (+1 right, -1 left, None when not known), from the frames first..last.
 
@@ -441,18 +447,18 @@ def judge_call(meta, frames, t, cfg: ViewConfig, spot_px=None, attack=None, thir
     return call
 
 
-def judge_calls(meta, frames, cfg, at=None, spot_px=None, lag=WHISTLE_LAG_S, attack=None, third=None, events=(), marks=()):
+def judge_calls(meta, frames, cfg, at=None, spot_px=None, attack=None, third=None, events=(), marks=()):
     """Calls at the given incident times, or else every marked incident plus every whistle nobody has looked at.
 
-    For such a whistle the incident is taken to be at the ball, `lag` s before it. A stoppage is only a call when marked.
+    For such a whistle the incident is taken to be at the ball, a little before it (look_s).
     """
     if at:
         return [judge_call(meta, frames, t, cfg, spot_px, attack, third) for t in at]
     calls = [dict(judge_call(meta, frames, m["time_s"], cfg, m["spot"], attack, third), event=m["event"], event_s=m["event_s"])
              for m in marks if m["spot"]]
-    calls += [dict(judge_call(meta, frames, max(e["event_s"] - lag, 0.0), cfg, None, attack, third), event=e["event"],
+    calls += [dict(judge_call(meta, frames, e["look_s"], cfg, None, attack, third), event=e["event"],
                    event_s=e["event_s"])
-              for e in events if "whistle" in e["event"] and mark_of(marks, e["event_s"]) is None]
+              for e in events if mark_of(marks, e["event_s"]) is None]
     return sorted(calls, key=lambda c: c["event_s"])
 
 

@@ -7,7 +7,6 @@ import os
 from soccer_active_play.cli import _add_detector_args, _detector
 
 from . import marking, pipeline
-from .events import STOPPAGE, find_events
 from .field import ATTACKING, DEFENSIVE, MIDDLE
 from .visibility import ViewConfig
 
@@ -64,13 +63,13 @@ def _print(calls):
 def _mark(a, path):
     meta, frames = pipeline.load_view(a.analysis)
     marks, fps = marking.load_marks(path), meta["fps"]
-    events = find_events(a.video, meta, frames)
+    events = pipeline.find_events(a.video, meta, frames)
     known = [{"event": m["event"], "event_s": m["event_s"], "look_s": m["event_s"]} for m in marks]
     for e in known + [{"event": "added", "event_s": t, "look_s": t} for t in a.at if t < len(frames) / fps]:
         if all(abs(e["event_s"] - o["event_s"]) > marking.SAME_S for o in events):
             events.append(e)
     if not events:
-        raise SystemExit("no whistle or stoppage found: give a time to stop at with --at")
+        raise SystemExit("no whistle found: give a time to stop at with --at")
     events.sort(key=lambda e: e["event_s"])
 
     def on_ground(i, x, y):
@@ -91,7 +90,7 @@ def main(argv=None):
     p.add_argument("video"); p.add_argument("-o", "--out")
     _add_analyze_args(p)
 
-    p = sub.add_parser("mark", help="click where each incident happened; stops at every whistle and stoppage")
+    p = sub.add_parser("mark", help="click where each incident happened; stops just before every whistle")
     p.add_argument("video"); p.add_argument("analysis")
     p.add_argument("--marks", help="marks file (default: <video>.marks.csv)")
     p.add_argument("--at", type=float, nargs="+", default=[], help="more times (s) to stop at, for calls that were not found")
@@ -129,14 +128,11 @@ def main(argv=None):
     if a.marks and not os.path.exists(a.marks):
         ap.error(f"no marks file {a.marks}")
     marks = marking.load_marks(marks_path)
-    events = [] if a.at and a.cmd == "calls" else find_events(a.video, meta, frames)
-    left = sum(e["event"] == STOPPAGE and marking.mark_of(marks, e["event_s"]) is None for e in events)
-    if left and not a.at:
-        print(f"{left} stoppage(s) not marked, so not scored:  python -m referee_view mark")
+    events = [] if a.at and a.cmd == "calls" else pipeline.find_events(a.video, meta, frames, a.whistle_lag)
     if a.cmd == "calls":
         if a.spot and (not a.at or len(a.at) != 1):
             ap.error("--spot needs exactly one --at time")
-        calls = pipeline.judge_calls(meta, frames, cfg, a.at, a.spot, a.whistle_lag, a.attack, third, events, marks)
+        calls = pipeline.judge_calls(meta, frames, cfg, a.at, a.spot, a.attack, third, events, marks)
         folder = a.out or stem + ".calls"
         for path in pipeline.call_images(a.video, meta, frames, calls, cfg, folder):
             print("still ->", path)
@@ -144,7 +140,7 @@ def main(argv=None):
         pipeline.write_calls(os.path.join(folder, "calls.csv"), calls)
         _print(calls)
         return
-    calls = pipeline.judge_calls(meta, frames, cfg, a.at, None, a.whistle_lag, a.attack, third, events, marks)
+    calls = pipeline.judge_calls(meta, frames, cfg, a.at, None, a.attack, third, events, marks)
     pipeline.render(a.video, meta, frames, a.out or stem + ".refview.mp4", cfg, calls, a.csv, events=events)
     _print(calls)
 

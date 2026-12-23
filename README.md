@@ -209,14 +209,13 @@ who stood there. Call credibility is about the referee; `view.csv` lists what ea
 ### Marking the incident
 
 A call can be for something off the ball, or away from where the ball ends up. `mark` opens the video just before every
-whistle and every stoppage. Step to the moment (`a` / `d` one frame, `j` / `l` half a second, space plays) and click the
+stoppage, which for now means every whistle heard in the audio. Step to the moment (`a` / `d` one frame, `j` / `l` half a second, space plays) and click the
 ground where it happened; click again to move the mark. Enter goes to the next one, `b` back, `x` means no call here, `q`
 quits. Every click is saved, and the next run starts at the first one you have not done. `--at 12.4` adds a stop at a
 moment the tool did not find.
 
 `calls` and `render` pick up `<video>.marks.csv` by themselves (or `--marks FILE`). A whistle you have not looked at is
-scored at the ball, and the card says "assumed at the ball". A stoppage is scored only when you mark it, because many
-stoppages are not the referee's call.
+scored at the ball, and the card says "assumed at the ball".
 
 ### Credibility of a call
 
@@ -257,7 +256,7 @@ poor one ([Johansen & Erikstad 2021](https://pmc.ncbi.nlm.nih.gov/articles/PMC78
 | Yards and angles while zooming | Focal length measured from how the background shifts as the camera turns; one ground scale for the whole clip, corrected for the camera looking down (`calibration.py`) |
 | Thirds | The halfway line is the white line running straight away from the camera with the centre circle on it; the measured pan carries it to every frame (`field.py`) |
 | Which way the attack goes | The team clearly nearest the ball attacks away from the goal it defends (the side its players stand on). In a duel, the way the ball travelled over the last 3 seconds decides (`field.py`) |
-| Whistles and stoppages | Whistles from the audio; play stops when the typical player goes from running to walking for a second. A stoppage within 3 seconds after a whistle belongs to it (`events.py`) |
+| Stoppages | Every whistle found in the audio (`stoppage_detection/whistle_timestamps.py`) |
 | Blocked areas | Every other person hides the ground behind them, as an upright cylinder (`visibility.py`) |
 
 ### Known limits
@@ -272,7 +271,6 @@ poor one ([Johansen & Erikstad 2021](https://pmc.ncbi.nlm.nih.gov/articles/PMC78
   Without them the call is scored as the middle third and says so.
 * The way of the attack can be read wrongly, for instance after a long ball backwards. Check the card, use `--attack`.
 * The whistle finder misses some whistles and can pick up other sounds; use `--at` for a known moment.
-* Stoppages have only been tried on three short clips. Play that goes on at walking pace also looks like a stoppage.
 * If the camera never turns, zoom cannot be measured and `--hfov` (default 70) is used.
 * `--player-height-m` sets the yard scale, as in Active Play.
 
