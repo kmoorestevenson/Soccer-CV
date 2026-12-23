@@ -346,7 +346,7 @@ video  ->  YOLO people + ball  ->  ByteTrack ids  ->  ball search + gap bridging
 #### 1. Whistle detection (`whistle_timestamps.py`)
 Extracts the audio with ffmpeg and looks for the sound of a pealess referee whistle (Fox 40 type): **two steady tones side by side**, typically around 3600 and 4000 Hz. A sound counts as a whistle only if:
 
-- **two tones hold their pitch** together for at least 0.22 s, both between 2850 and 4400 Hz and 200-800 Hz apart,
+- **two tones hold their pitch** together for at least 0.22 s, both between 2500 and 4400 Hz and 200-800 Hz apart,
 - **both stand out** from the frequencies around them. Loudness does not matter, so distant whistles count; when there is shouting at the same moment they have to stand out more,
 - **nothing continues the pattern below them**: a voice is a ladder of evenly spaced harmonics, a whistle is not.
 
@@ -356,6 +356,16 @@ Extracts the audio with ffmpeg and looks for the sound of a pealess referee whis
 | 15 min of a Hudl match, 22 whistles (not used for tuning) | 13 found, 85 false alarms | 16 found, 1 false alarm |
 
 The misses are very short chirps and faint, distant whistles; `--min-strength 9` finds a few more of them at the cost of more false alarms. It cannot tell the match referee's whistle from one on the next field. A pea whistle has a single tone and is not found by default: `--single-tone` runs the original detector for those.
+
+Whistles referees normally use, against that 2500-4400 Hz band:
+
+| Whistle | Pitch | Covered |
+|---|---|---|
+| Molten Valkeen, Molten Dolfin F | [3670 + 4150 Hz](https://shop.moltensports.jp/products/ra0030-k) (maker's figure for the Valkeen; [retailer's](https://allzweck.de/en/products/molten-dolfin-f-referee-whistle) for the Dolfin F) | Yes |
+| Fox 40 Classic, Fox 40 Fuziun CMG | No reliable published tones | Unconfirmed: needs a recording |
+| Acme Tornado 635 | One retailer says [1900-3200 Hz](https://www.kiam-harmony.net/tornado-no-635-schiedsrichterpfeife.html) | Unconfirmed, may be too low: needs a recording |
+
+`--fmin 1900` covers the whole Tornado range, but on 45 minutes of match audio it added 12 false alarms.
 
 #### 2. Detection and tracking (`pipeline.py`)
 For each frame, one YOLO pass finds people and ball candidates. People are tracked with ByteTrack. The pipeline also records the per-frame cues used for classification: players lying on the ground, opposing players in contact, whether the referee is on screen, and the ball position.

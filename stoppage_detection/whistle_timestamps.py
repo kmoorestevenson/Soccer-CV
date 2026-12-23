@@ -21,7 +21,7 @@ from scipy.ndimage import maximum_filter1d, median_filter, uniform_filter1d
 from scipy.signal import find_peaks, stft
 
 # What counts as a whistle; see detect_whistles().
-FMIN, FMAX = 2850.0, 4400.0              # both tones lie in this band, Hz
+FMIN, FMAX = 2500.0, 4400.0              # both tones lie in this band, Hz
 MIN_GAP_HZ, MAX_GAP_HZ = 200.0, 800.0    # distance between the two tones
 MIN_STRENGTH = 11.0                      # dB the weaker tone stands out from the frequencies around it
 CLUTTER_DB = 1.5                         # ... and this much more for every other tone heard with them

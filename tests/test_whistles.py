@@ -25,7 +25,7 @@ def add(audio, at, seconds, freqs, level):
     return audio
 
 
-@pytest.mark.parametrize("tones", [(3600, 4000), (3100, 3720)])
+@pytest.mark.parametrize("tones", [(3600, 4000), (3100, 3720), (3670, 4150)])      # last: Molten Valkeen / Dolfin F
 def test_finds_a_two_tone_whistle(tones):
     found = detect_whistles(add(noise(10), 4.0, 0.5, tones, 0.01), SR)
     assert len(found) == 1
