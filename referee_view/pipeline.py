@@ -347,8 +347,8 @@ def whistle_times(video):
     return [e["start"] for e in detect_whistles(extract_audio(video, 16000), 16000)]
 
 
-def read_attack(meta, frames, first, last, spots_px, attack=None):
-    """(team on the ball or None, way it attacks: +1 right / -1 left / None) from the frames first..last.
+def read_attack(meta, frames, first, last, spots_px):
+    """Way the team on the ball attacks (+1 right, -1 left, None when not known), from the frames first..last.
 
     Possession decides when one team clearly has the ball; in a duel or a scramble, the way the ball has travelled does.
     """
@@ -366,11 +366,9 @@ def read_attack(meta, frames, first, last, spots_px, attack=None):
     if n < 3 or n < 0.75 * sum(votes.values()):
         team = None
     right = field.right_hand_team(meta, frames, lambda rec: ground_of(meta, rec))
-    if attack is None:
-        attack = field.ball_run(xs) if team is None or right is None else -1 if team == right else 1
-    if attack is not None and right is not None:
-        team = 1 - right if attack > 0 else right
-    return team, attack
+    if team is None or right is None:
+        return field.ball_run(xs)
+    return -1 if team == right else 1
 
 
 def teams_on_ground(gm, rec):
@@ -397,19 +395,16 @@ def judge_call(meta, frames, t, cfg: ViewConfig, spot_px=None, attack=None, thir
         elif frames[i]["ball"] is not None and frames[i]["ball"][2] <= BALL_MAX_GAP:
             spots_px[i] = frames[i]["ball"][:2]
 
-    team, way = read_attack(meta, frames, before, mid, spots_px, {"right": 1, "left": -1}.get(attack))
-    spots, xs, pressures, no_ref = [], [], [], 0
+    way = {"right": 1, "left": -1}.get(attack) or read_attack(meta, frames, before, mid, spots_px)
+    spots, xs, no_ref = [], [], 0
     for i in range(max(mid - half, 0), end + 1):
         rec = frames[i]
         st = view_state(meta, rec, cfg, spots_px[i] if spot_px is not None else None)
         ref = st and st["officials"].get("REF")
         no_ref += not ref
         if ref and ref["spot"]:
-            at = ref["spot"]["pos"]
             spots.append((i, ref["spot"]))
-            xs.append(field.pitch_x(meta, rec, at))
-            if team is not None:
-                pressures.append(field.pressure_on(teams_on_ground(st["gm"], rec), at, team))
+            xs.append(field.pitch_x(meta, rec, ref["spot"]["pos"]))
     if len(spots) < 3:
         return dict(call, reason="referee not found or facing unknown" if no_ref > half
                     else "ball not found: give the incident's position with --spot")
@@ -419,17 +414,13 @@ def judge_call(meta, frames, t, cfg: ViewConfig, spot_px=None, attack=None, thir
         third = field.third_of(float(np.median(xs)), way, cfg.pitch_length_yd)
     if third is None:
         unknown.append("third not known, scored as the middle third: give --third, or --attack left/right")
-    if not pressures:
-        unknown.append("team on the ball not known, scored without pressure")
-    pressure = float(np.median(pressures)) if pressures else 0.0
     med = {k: float(np.median([s[k] for _, s in spots])) for k in ("clear", "off", "dist")}
-    angle, near = angle_score(med["off"], cfg.fov_deg), proximity_score(med["dist"], third or field.MIDDLE, pressure)
+    angle, near = angle_score(med["off"], cfg.fov_deg), proximity_score(med["dist"], third or field.MIDDLE)
     call.update(frame=min(spots, key=lambda s: abs(s[0] - mid))[0],
                 credibility=round(credibility(angle, near, med["clear"])),
                 angle_score=round(angle), proximity_score=round(near), sight_factor=round(sight_factor(med["clear"]), 2),
                 angle_off_deg=round(med["off"]), distance_yd=round(med["dist"], 1),
                 third=third or "", attack={1: "right", -1: "left"}.get(way, ""),
-                pressure=round(pressure, 2) if pressures else "", pressure_level=field.pressure_label(pressure) if pressures else "",
                 clear_pct=round(100 * med["clear"]), line_of_sight=view_label(med["off"], med["clear"], cfg),
                 frames_used=len(spots), reason="; ".join(unknown))
     if call["line_of_sight"] == NOT_IN_VIEW:
@@ -447,7 +438,7 @@ def judge_calls(video, meta, frames, cfg, at=None, spot_px=None, lag=WHISTLE_LAG
 
 
 CALL_FIELDS = ["whistle_s", "time_s", "credibility", "angle_score", "proximity_score", "sight_factor", "angle_off_deg",
-               "distance_yd", "third", "attack", "pressure", "pressure_level", "line_of_sight", "clear_pct", "frames_used", "reason"]
+               "distance_yd", "third", "attack", "line_of_sight", "clear_pct", "frames_used", "reason"]
 
 
 def write_calls(path, calls):

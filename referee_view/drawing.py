@@ -160,7 +160,6 @@ def _call_card(p, call, x, y, u):
             ("Proximity", f"{call['proximity_score']}", f"{call['distance_yd']:.0f} yd away", COL_SPOT),
             ("  third", "", call["third"] or "not known", COL_SPOT),
             ("  attack", "", f"towards the {call['attack']}" if call["attack"] else "not known", COL_SPOT),
-            ("  pressure", "", call["pressure_level"] or "not known", COL_SPOT),
             ("Line of sight", f"x{call['sight_factor']:.2f}", clear, COL_LABEL[los])]):
         yy = y + (76 + 29 * i) * u
         _text(p, name, x, yy, 0.55 * u, GREY)

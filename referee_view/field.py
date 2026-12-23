@@ -1,4 +1,4 @@
-"""Where on the pitch things are: the halfway line, the thirds, who attacks which way, and defensive pressure.
+"""Where on the pitch things are: the halfway line, the thirds, and who attacks which way.
 
 VEO / Hudl cameras stand by the halfway line, so the halfway line is the one white line that runs straight away from the
 camera, with the centre circle on it. Finding it once in a clip is enough: the measured pan carries it to every frame.
@@ -19,7 +19,6 @@ MIN_LINE, MIN_CIRCLE = 0.45, 0.35   # share of the line / circle that has to loo
 POSSESSION_YD = 4.0                 # the ball belongs to the nearest player within this distance
 DUEL_YD = 1.5                       # both teams this equally near: nobody clearly has it
 RUN_YD = 12.0                       # a ball that moved this far shows which way the team on it attacks
-PRESSURE_YD = 6.0                   # defenders nearer to the ball than this apply pressure
 
 
 # ------------------------------------------------------------------ halfway line
@@ -182,7 +181,7 @@ def right_hand_team(meta, frames, ground_of):
     return int(np.median(gaps) > 0)
 
 
-# ------------------------------------------------------------------ possession and pressure
+# ------------------------------------------------------------------ possession
 def team_on_ball(players, ball):
     """Team clearly nearest to the ball; None when nobody is near or it is a duel. players: [(position, role, team)]."""
     d = [min((math.dist(pos, ball) for pos, role, t in players if role == "player" and t == team), default=np.inf)
@@ -199,14 +198,3 @@ def ball_run(xs):
     n = max(len(xs) // 5, 3)
     run = np.median(xs[-n:]) - np.median(xs[:n])
     return None if abs(run) < RUN_YD else 1 if run > 0 else -1
-
-
-def pressure_on(players, ball, attackers):
-    """Defensive pressure on the ball, 0 (none) to 1: every defender within PRESSURE_YD adds more the closer they are."""
-    total = sum(max(0.0, 1 - math.dist(pos, ball) / PRESSURE_YD) for pos, role, team in players
-                if role == "player" and team == 1 - attackers)
-    return min(total, 1.0)
-
-
-def pressure_label(p):
-    return "high" if p >= 0.6 else "medium" if p >= 0.25 else "low"

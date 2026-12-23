@@ -8,7 +8,7 @@ import pytest
 from referee_view import orientation as ori
 from referee_view.calibration import TiltedGround, focal_pair, ground_scale
 from referee_view.credibility import credibility, proximity_score
-from referee_view.field import (ATTACKING, DEFENSIVE, MIDDLE, ball_run, pitch_x, pressure_on, team_on_ball, third_lines,
+from referee_view.field import (ATTACKING, DEFENSIVE, MIDDLE, ball_run, pitch_x, team_on_ball, third_lines,
                                 third_of)
 from referee_view.pipeline import covered, find_officials, judge_call, same_kit, view_state
 from referee_view.visibility import (BLOCKED, HIDDEN, NOT_IN_VIEW, OUTSIDE, SEEN, VISIBLE, ViewConfig, classify,
@@ -92,11 +92,10 @@ def test_credibility_parts():
     assert credibility(100, 100, 0) < credibility(100, 100, 0.5) < credibility(100, 100, 1)
 
 
-def test_proximity_is_strictest_in_the_attacking_third_and_under_pressure():
+def test_proximity_is_strictest_in_the_attacking_third():
     a, m, d = (proximity_score(30, third) for third in (ATTACKING, MIDDLE, DEFENSIVE))
     assert a < m < d
     assert proximity_score(18, ATTACKING) == 100 > proximity_score(19, ATTACKING)
-    assert proximity_score(30, MIDDLE, pressure=1.0) < proximity_score(30, MIDDLE, pressure=0.3) < m
 
 
 def test_thirds_follow_the_attack():
@@ -113,11 +112,8 @@ def test_pitch_position_with_a_turned_camera():
         assert pitch_x(meta, {"pan": 0.3}, line[10]) == pytest.approx(x)
 
 
-def test_pressure_counts_close_defenders_only():
-    ball, us, them = (0.0, 30.0), 0, 1
-    assert pressure_on([((0, 29), "player", us), ((0, 45), "player", them)], ball, us) == 0
-    one = pressure_on([((3, 30), "player", them)], ball, us)
-    assert 0 < one < pressure_on([((3, 30), "player", them), ((-2, 30), "player", them)], ball, us) <= 1
+def test_team_on_the_ball():
+    ball = (0.0, 30.0)
     assert team_on_ball([((1, 30), "player", 1), ((3, 30), "player", 0)], ball) == 1
     assert team_on_ball([((9, 30), "player", 1)], ball) is None
     assert team_on_ball([((1, 30), "player", 1), ((-1.5, 30), "player", 0)], ball) is None  # a duel

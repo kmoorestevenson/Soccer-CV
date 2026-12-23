@@ -211,7 +211,7 @@ being close does not make up for looking the wrong way.
 | Part | How it is scored |
 |---|---|
 | Angle of view | 100 within 15 degrees of the centre of view, 0 at the edge of the cone |
-| Proximity | How close the referee was against how close they should be, which depends on the third and the pressure (below) |
+| Proximity | How close the referee was against how close they should be, which depends on the third (below) |
 | Line of sight | x1 with a clear view, down to x0.3 when the incident was completely hidden |
 
 | Ball is in the | Proximity 100 within | Proximity 0 from |
@@ -220,10 +220,10 @@ being close does not make up for looking the wrong way.
 | middle third | 22 yd | 50 yd |
 | defensive third | 26 yd | 60 yd |
 
-Thirds are seen from the team on the ball. **Defensive pressure** makes both distances up to 30% shorter: every defender
-within 6 yd of the ball adds to it, more the closer they are.
+Thirds are seen from the team on the ball. Defensive pressure is not part of the score for now: it needs a more reliable
+ball detection.
 
-Angle, distance, line of sight and pressure are medians over the second around the incident. A whistle's incident is taken
+Angle, distance and line of sight are medians over the second around the incident. A whistle's incident is taken
 as 1 second before it (`--whistle-lag`). What the tool cannot read is said in the output, and you can fill it in:
 `--attack left|right` (way the team on the ball attacks, as seen in the video), `--third attacking|middle|defensive`, and
 `--pitch-length` (default 110 yd).

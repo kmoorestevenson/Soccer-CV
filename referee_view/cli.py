@@ -52,8 +52,7 @@ def _print(calls):
             print(head + f"not scored: {c['reason']}")
         else:
             print(head + f"credibility {c['credibility']:3d}  (angle {c['angle_score']}, {c['angle_off_deg']} deg off centre; "
-                         f"proximity {c['proximity_score']}, {c['distance_yd']} yd, {c['third'] or 'third not known'}, "
-                         f"pressure {c['pressure_level'] or 'not known'}; "
+                         f"proximity {c['proximity_score']}, {c['distance_yd']} yd, {c['third'] or 'third not known'}; "
                          f"line of sight {c['line_of_sight']}, x{c['sight_factor']})")
             if c["reason"]:
                 print(" " * 11 + c["reason"])
