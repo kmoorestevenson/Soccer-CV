@@ -1,4 +1,4 @@
-"""Command line:  python -m referee_view {analyze,render,calls,run} ..."""
+"""Command line:  python -m referee_view {analyze,mark,render,calls,run} ..."""
 from __future__ import annotations
 
 import argparse
@@ -6,8 +6,11 @@ import os
 
 from soccer_active_play.cli import _add_detector_args, _detector
 
-from . import pipeline
+from . import marking, pipeline
+from .field import ATTACKING, DEFENSIVE, MIDDLE
 from .visibility import ViewConfig
+
+THIRDS = {"attacking": ATTACKING, "middle": MIDDLE, "defensive": DEFENSIVE}
 
 
 def _add_analyze_args(p):
@@ -19,14 +22,21 @@ def _add_analyze_args(p):
 
 
 def _add_view_args(p):
+    p.add_argument("--pitch-length", type=float, default=110.0, help="goal line to goal line, yards (default 110)")
     p.add_argument("--fov", type=float, default=120.0, help="full angle of the view cone, degrees (default 120)")
     p.add_argument("--range", type=float, default=40.0, help="length of the view cone, yards (default 40)")
 
 
 def _add_call_args(p):
-    p.add_argument("--at", type=float, nargs="+", help="incident time(s) in seconds (default: every whistle in the audio)")
+    p.add_argument("--attack", choices=["left", "right"],
+                   help="way the team on the ball attacks, as seen in the video (default: worked out from the teams)")
+    p.add_argument("--third", choices=list(THIRDS), help="third of the pitch, seen from the team on the ball "
+                                                         "(default: worked out from the halfway line)")
+    p.add_argument("--at", type=float, nargs="+", help="incident time(s) in seconds (default: the marked incidents, and "
+                                                           "every whistle not looked at yet)")
     p.add_argument("--whistle-lag", type=float, default=pipeline.WHISTLE_LAG_S,
-                   help="seconds between an incident and its whistle (default 1.0)")
+                   help="seconds between an incident and its whistle, when it is not marked (default 1.0)")
+    p.add_argument("--marks", help="marks file (default: <video>.marks.csv, when there is one)")
 
 
 def _analyze(a, out):
@@ -37,14 +47,39 @@ def _analyze(a, out):
 
 def _print(calls):
     if not calls:
-        print("no whistles found: give the incident time with --at")
+        print("no calls: no whistle was heard and nothing is marked. Use mark, or give the incident time with --at")
     for c in calls:
         head = f"{c['time_s']:7.2f} s  "
         if c["credibility"] is None:
             print(head + f"not scored: {c['reason']}")
         else:
-            print(head + f"credibility {c['credibility']:3d}  (angle {c['angle_score']}, {c['angle_off_deg']} deg off centre; "
-                         f"proximity {c['proximity_score']}, {c['distance_yd']} yd)  line of sight: {c['line_of_sight']}")
+            print(head + f"credibility {c['credibility']:3d}  (incident {c['incident']}; angle {c['angle_score']}, {c['angle_off_deg']} deg off centre; "
+                         f"proximity {c['proximity_score']}, {c['distance_yd']} yd, {c['third'] or 'third not known'}; "
+                         f"line of sight {c['line_of_sight']}, x{c['sight_factor']})")
+            if c["reason"]:
+                print(" " * 11 + c["reason"])
+
+
+def _mark(a, path):
+    meta, frames = pipeline.load_view(a.analysis)
+    marks, fps = marking.load_marks(path), meta["fps"]
+    events = pipeline.find_events(a.video, meta, frames)
+    known = [{"event": m["event"], "event_s": m["event_s"], "look_s": m["event_s"]} for m in marks]
+    for e in known + [{"event": "added", "event_s": t, "look_s": t} for t in a.at if t < len(frames) / fps]:
+        if all(abs(e["event_s"] - o["event_s"]) > marking.SAME_S for o in events):
+            events.append(e)
+    if not events:
+        raise SystemExit("no whistle found: give a time to stop at with --at")
+    events.sort(key=lambda e: e["event_s"])
+
+    def on_ground(i, x, y):
+        gm = pipeline.ground_of(meta, frames[i])
+        return gm is None or y > gm.y0 + 2 / gm.k
+
+    marking.run_window(a.video, marking.Marker(events, marks, len(frames), fps, on_ground,
+                                               lambda m: marking.save_marks(path, m)))
+    print(f"{sum(bool(m['spot']) for m in marks)} marked, {sum(m['no_call'] for m in marks)} without a call, "
+          f"{sum(marking.mark_of(marks, e['event_s']) is None for e in events)} left -> {path}")
 
 
 def main(argv=None):
@@ -54,6 +89,11 @@ def main(argv=None):
     p = sub.add_parser("analyze", help="find the players and the referee's facing once; writes an analysis file")
     p.add_argument("video"); p.add_argument("-o", "--out")
     _add_analyze_args(p)
+
+    p = sub.add_parser("mark", help="click where each incident happened; stops just before every whistle")
+    p.add_argument("video"); p.add_argument("analysis")
+    p.add_argument("--marks", help="marks file (default: <video>.marks.csv)")
+    p.add_argument("--at", type=float, nargs="+", default=[], help="more times (s) to stop at, for calls that were not found")
 
     p = sub.add_parser("render", help="video with the view cone, the blocked areas and the top-down map")
     p.add_argument("video"); p.add_argument("analysis"); p.add_argument("-o", "--out")
@@ -75,24 +115,33 @@ def main(argv=None):
     if a.cmd == "analyze":
         _analyze(a, a.out or stem + ".refview.json.gz")
         return
-    cfg = ViewConfig(fov_deg=a.fov, range_yd=a.range)
+    marks_path = a.marks or stem + ".marks.csv"
+    if a.cmd == "mark":
+        _mark(a, marks_path)
+        return
+    cfg = ViewConfig(fov_deg=a.fov, range_yd=a.range, pitch_length_yd=a.pitch_length)
+    third = THIRDS.get(a.third)
     if a.cmd == "run":
         meta, frames = _analyze(a, stem + ".refview.json.gz")
     else:
         meta, frames = pipeline.load_view(a.analysis)
+    if a.marks and not os.path.exists(a.marks):
+        ap.error(f"no marks file {a.marks}")
+    marks = marking.load_marks(marks_path)
+    events = [] if a.at and a.cmd == "calls" else pipeline.find_events(a.video, meta, frames, a.whistle_lag)
     if a.cmd == "calls":
         if a.spot and (not a.at or len(a.at) != 1):
             ap.error("--spot needs exactly one --at time")
-        calls = pipeline.judge_calls(a.video, meta, frames, cfg, a.at, a.spot, a.whistle_lag)
+        calls = pipeline.judge_calls(meta, frames, cfg, a.at, a.spot, a.attack, third, events, marks)
         folder = a.out or stem + ".calls"
-        for path in pipeline.call_images(a.video, meta, frames, calls, cfg, folder, a.spot):
+        for path in pipeline.call_images(a.video, meta, frames, calls, cfg, folder):
             print("still ->", path)
         os.makedirs(folder, exist_ok=True)
         pipeline.write_calls(os.path.join(folder, "calls.csv"), calls)
         _print(calls)
         return
-    calls = pipeline.judge_calls(a.video, meta, frames, cfg, a.at, None, a.whistle_lag)
-    pipeline.render(a.video, meta, frames, a.out or stem + ".refview.mp4", cfg, calls, a.csv)
+    calls = pipeline.judge_calls(meta, frames, cfg, a.at, None, a.attack, third, events, marks)
+    pipeline.render(a.video, meta, frames, a.out or stem + ".refview.mp4", cfg, calls, a.csv, events=events)
     _print(calls)
 
 

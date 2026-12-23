@@ -15,7 +15,7 @@ bundled YOLO model (`weights.pt`) to find players, goalkeepers, referees and the
 | Feature | Status | Where it stands |
 |---|---|---|
 | Active Play | In progress | Works end to end; scored on a synthetic clip and tested on real VEO footage. Ball detection on real footage is the weak spot (misses about two thirds of visible balls; white boots read as balls). Next: zoom-aware yard scale, fine-tune on labeled VEO frames. |
-| Referee View | In progress | View cone, blocked areas, top-down map and call credibility work on real VEO clips. Body orientation only (no head turn). The credibility curves are a starting point, not fitted to real decisions. |
+| Referee View | In progress | View cone, blocked areas, top-down map and call credibility (angle, proximity by third, line of sight) work on real VEO clips; incidents can be marked by hand at each whistle. Body orientation only (no head turn). The score is a starting point, not fitted to real decisions. Later, once the ball is found reliably: defensive pressure, and stoppages other than whistles. |
 | Stoppages | In progress | Whistle detection and rule-based categories work; labeling, cue extraction and a match-grouped baseline trainer are in place. Categories are still rule-based guesses, not a model trained on real matches. |
 
 ## Repo layout
@@ -190,11 +190,14 @@ Finds the referee and the assistants, reads which way their bodies face, and sho
 python -m referee_view analyze match.mp4 --weights weights.pt -o match.refview.json.gz
 #    already ran Active Play on this video? add  --players-from match.analysis.json.gz  to skip finding the players again
 
-# 2. video with the view cone and a side panel: top-down map, ball status, call card at each whistle
+# 2. click where each incident happened (optional, needs a screen). Saved to match.marks.csv
+python -m referee_view mark match.mp4 match.refview.json.gz
+
+# 3. video with the view cone and a side panel: top-down map, ball status, call card at each call
 python -m referee_view render match.mp4 match.refview.json.gz -o match.refview.mp4 --csv view.csv
 
-# 3. credibility of calls: calls.csv plus a still of each
-python -m referee_view calls match.mp4 match.refview.json.gz                      # every whistle in the audio
+# 4. credibility of calls: calls.csv plus a still of each
+python -m referee_view calls match.mp4 match.refview.json.gz                      # your marks, plus whistles you have not looked at
 python -m referee_view calls match.mp4 match.refview.json.gz --at 12.4            # incident at 12.4 s, at the ball
 python -m referee_view calls match.mp4 match.refview.json.gz --at 12.4 --spot 910 455   # ... or at this pixel
 ```
@@ -203,18 +206,43 @@ Each official has one colour everywhere: referee blue, assistant 1 orange, assis
 can see, dark ground with stripes is hidden from them behind somebody, and grey on the map is off camera, so nobody knows
 who stood there. Call credibility is about the referee; `view.csv` lists what each official could see of every player. `--fov` (default 120 degrees) and `--range` (default 40 yards) set the cone.
 
-### Credibility = angle of view + proximity
+### Marking the incident
 
-| Part | 100 | 0 |
+A call can be for something off the ball, or away from where the ball ends up. `mark` opens the video just before every
+stoppage, which for now means every whistle heard in the audio. Step to the moment (`a` / `d` one frame, `j` / `l` half a second, space plays) and click the
+ground where it happened; click again to move the mark. Enter goes to the next one, `b` back, `x` means no call here, `q`
+quits. Every click is saved, and the next run starts at the first one you have not done. `--at 12.4` adds a stop at a
+moment the tool did not find.
+
+`calls` and `render` pick up `<video>.marks.csv` by themselves (or `--marks FILE`). A whistle you have not looked at is
+scored at the ball, and the card says "assumed at the ball".
+
+### Credibility of a call
+
+`credibility = angle^0.6 x proximity^0.4 x line of sight`, 0 to 100. Angle is the biggest part. The parts multiply, so
+being close does not make up for looking the wrong way.
+
+| Part | How it is scored |
+|---|---|
+| Angle of view | 100 within 15 degrees of the centre of view, 0 at the edge of the cone |
+| Proximity | How close the referee was against how close they should be, which depends on the third (below) |
+| Line of sight | x1 with a clear view, down to x0.3 when the incident was completely hidden |
+
+| Ball is in the | Proximity 100 within | Proximity 0 from |
 |---|---|---|
-| Angle of view: incident against the centre of view | within 15 degrees | at the edge of the cone |
-| Proximity: referee to incident | within 11 yd (10 m) | from 44 yd (40 m) |
+| attacking third | 18 yd | 40 yd |
+| middle third | 22 yd | 50 yd |
+| defensive third | 26 yd | 60 yd |
 
-The score is the square root of angle x proximity, so being close does not make up for looking the wrong way. It is the
-median over the second around the incident. A whistle's incident is taken as 1 second before it (`--whistle-lag`).
-**Line of sight** (seen / partly blocked / blocked) is shown next to the score and does not change it.
+Thirds are seen from the team on the ball. Defensive pressure is not part of the score for now: it needs a more reliable
+ball detection.
 
-The score says how good the view was, not whether the call was right. The curves are in `credibility.py`; they are a
+Angle, distance and line of sight are medians over the second around the incident. Without a mark, a whistle's
+incident is taken as 1 second before it (`--whistle-lag`). What the tool cannot read is said in the output, and you can fill it in:
+`--attack left|right` (way the team on the ball attacks, as seen in the video), `--third attacking|middle|defensive`, and
+`--pitch-length` (default 110 yd).
+
+The score says how good the view was, not whether the call was right. All numbers are in `credibility.py` and are a
 starting point. In a small study of 42 penalty situations in the Norwegian top league, decisions were correct in 83% of
 cases within 10 m, 64% at 10-20 m and 50% beyond 20 m, and in 86% with a clear sight of the incident against 27% with a
 poor one ([Johansen & Erikstad 2021](https://pmc.ncbi.nlm.nih.gov/articles/PMC7820113)).
@@ -225,17 +253,23 @@ poor one ([Johansen & Erikstad 2021](https://pmc.ncbi.nlm.nih.gov/articles/PMC78
 |---|---|
 | Who is who | Referee boxes linked into paths; the one nearest the middle of the players is the referee, up to two others in the same kit are assistants (`pipeline.py`) |
 | Body orientation | Pose model on the referee: signed shoulder width gives towards / away; nose, knees and running direction give the side; smoothed over about 0.3 s (`orientation.py`) |
-| Yards and angles while zooming | Focal length measured from how the background shifts as the camera turns; one ground scale for the whole clip (`calibration.py`) |
+| Yards and angles while zooming | Focal length measured from how the background shifts as the camera turns; one ground scale for the whole clip, corrected for the camera looking down (`calibration.py`) |
+| Thirds | The halfway line is the white line running straight away from the camera with the centre circle on it; the measured pan carries it to every frame (`field.py`) |
+| Which way the attack goes | The team clearly nearest the ball attacks away from the goal it defends (the side its players stand on). In a duel, the way the ball travelled over the last 3 seconds decides (`field.py`) |
+| Stoppages | Every whistle found in the audio (`stoppage_detection/whistle_timestamps.py`) |
 | Blocked areas | Every other person hides the ground behind them, as an upright cylinder (`visibility.py`) |
 
 ### Known limits
 
 * **Body, not eyes**: a referee looking over their shoulder is shown as looking where the chest points.
-* The incident defaults to the ball. An airborne ball reads as further away; a ball far from everybody is ignored. When
-  the ball was missed, give `--spot`.
+* Without a mark the incident defaults to the ball. An airborne ball reads as further away; a ball far from everybody is ignored. When
+  the ball was missed, use `mark` or `--spot`.
 * An assistant in a different kit colour from the referee is left out. Assistants on the camera's own touchline are rarely
   in the picture.
 * People off camera or missed by the detector cast no shadow.
+* Thirds need the halfway line and part of the centre circle in the clip at least once, and a camera by the halfway line.
+  Without them the call is scored as the middle third and says so.
+* The way of the attack can be read wrongly, for instance after a long ball backwards. Check the card, use `--attack`.
 * The whistle finder misses some whistles and can pick up other sounds; use `--at` for a known moment.
 * If the camera never turns, zoom cannot be measured and `--hfov` (default 70) is used.
 * `--player-height-m` sets the yard scale, as in Active Play.

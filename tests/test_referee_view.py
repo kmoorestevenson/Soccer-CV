@@ -6,9 +6,12 @@ import numpy as np
 import pytest
 
 from referee_view import orientation as ori
-from referee_view.calibration import focal_pair, ground_scale
-from referee_view.credibility import credibility
-from referee_view.pipeline import covered, find_officials, judge_call, same_kit, view_state
+from referee_view.calibration import TiltedGround, focal_pair, ground_scale
+from referee_view.credibility import credibility, proximity_score
+from referee_view.field import (ATTACKING, DEFENSIVE, MIDDLE, ball_run, pitch_x, team_on_ball, third_lines,
+                                third_of)
+from referee_view.marking import Marker, load_marks, save_marks
+from referee_view.pipeline import (covered, find_officials, judge_call, judge_calls, moved, same_kit, view_state)
 from referee_view.visibility import (BLOCKED, HIDDEN, NOT_IN_VIEW, OUTSIDE, SEEN, VISIBLE, ViewConfig, classify,
                                      clear_fraction, status)
 
@@ -46,8 +49,9 @@ def test_focal_length_from_a_panning_camera():
     R = cv2.Rodrigues(np.array([0.01, 0.12, 0.0]))[0]
     r = np.c_[p / 1300.0, np.ones(400)] @ R.T
     q = r[:, :2] / r[:, 2:] * 1350.0 + rng.normal(0, 0.4, (400, 2))
-    f1, f2, sd = focal_pair(p, q)
+    f1, f2, sd, got = focal_pair(p, q)
     assert f1 == pytest.approx(1300, rel=0.02) and f2 == pytest.approx(1350, rel=0.02) and sd < 0.02
+    assert np.allclose(got, R, atol=0.003)
 
 
 def test_ground_scale_with_a_tilting_camera():
@@ -81,10 +85,45 @@ def test_status_of_players():
     assert 0 < clear_fraction(REF, (0.0, 35.0), [(0.3, 34.0)], CFG) < 1
 
 
-def test_credibility_needs_both_angle_and_proximity():
-    assert credibility(0, 8) == 100
-    assert credibility(60, 8) == 0 and credibility(0, 44) == 0
-    assert credibility(10, 12) > credibility(40, 12) > credibility(40, 30)
+def test_credibility_parts():
+    assert credibility(100, 100) == pytest.approx(100)
+    assert credibility(0, 100) == 0 and credibility(100, 0) == 0
+    assert credibility(100, 50) > credibility(50, 100)                      # angle counts most
+    assert credibility(100, 100, clear=0) == pytest.approx(30)              # a blocked view lowers it
+    assert credibility(100, 100, 0) < credibility(100, 100, 0.5) < credibility(100, 100, 1)
+
+
+def test_proximity_is_strictest_in_the_attacking_third():
+    a, m, d = (proximity_score(30, third) for third in (ATTACKING, MIDDLE, DEFENSIVE))
+    assert a < m < d
+    assert proximity_score(18, ATTACKING) == 100 > proximity_score(19, ATTACKING)
+
+
+def test_thirds_follow_the_attack():
+    assert [third_of(x, 1, 110) for x in (-30, 0, 30)] == [DEFENSIVE, MIDDLE, ATTACKING]
+    assert third_of(30, -1, 110) == DEFENSIVE
+    assert third_of(5, None, 110) == MIDDLE and third_of(30, None, 110) is None
+
+
+def test_pitch_position_with_a_turned_camera():
+    meta = {"halfway": {"angle": 0.0, "offset": 0.0, "centre": 36.0}}
+    # camera turned 45 deg right: a point straight ahead lies right of the halfway line
+    assert pitch_x(meta, {"pan": math.radians(45)}, (0.0, 30.0)) == pytest.approx(21.2, abs=0.1)
+    for line, x in zip(third_lines(meta, {"pan": 0.3}, 120), (-20, 20)):
+        assert pitch_x(meta, {"pan": 0.3}, line[10]) == pytest.approx(x)
+
+
+def test_team_on_the_ball():
+    ball = (0.0, 30.0)
+    assert team_on_ball([((1, 30), "player", 1), ((3, 30), "player", 0)], ball) == 1
+    assert team_on_ball([((9, 30), "player", 1)], ball) is None
+    assert team_on_ball([((1, 30), "player", 1), ((-1.5, 30), "player", 0)], ball) is None  # a duel
+
+
+def test_ball_run_shows_the_attack():
+    assert ball_run(list(np.linspace(-20, 25, 60))) == 1
+    assert ball_run(list(np.linspace(13, -11, 60))) == -1
+    assert ball_run([5.0] * 60) is None
 
 
 def match(ball):
@@ -98,7 +137,10 @@ def match(ball):
 def test_call_on_ball_and_on_spot():
     meta, frames = match(ball=[960, 450, 0])
     on_ball = judge_call(meta, frames, 0.5, CFG)
-    assert on_ball["credibility"] > 90 and on_ball["line_of_sight"] == SEEN
+    assert on_ball["credibility"] > 80 and on_ball["line_of_sight"] == SEEN
+    assert "third" in on_ball["reason"]  # no halfway line in this clip: said, not guessed
+    near_goal = judge_call(meta, frames, 0.5, CFG, third=ATTACKING)
+    assert near_goal["credibility"] <= on_ball["credibility"]
     behind = judge_call(meta, frames, 0.5, CFG, spot_px=(960, 1000))
     assert behind["credibility"] == 0 and behind["line_of_sight"] == NOT_IN_VIEW
 
@@ -153,3 +195,56 @@ def test_someone_in_front_covers_an_official():
     assert covered(ar, [[1, 95, 215, 130, 300, "player", 0]])
     assert not covered(ar, [[1, 95, 180, 130, 260, "player", 0]])       # behind
     assert not covered(ar, [[1, 101, 201, 131, 271, "referee", -1]])    # the official's own box
+
+
+def test_ground_of_a_camera_looking_down():
+    # exact pinhole: 4.2 m up, 15 degrees down, focal length 1100 px
+    f, t, high, person = 1100.0, math.radians(15), 4.2 * 1.0936, 1.78 * 1.0936
+
+    def pixel(X, Y, Z):
+        v, z = Y * math.cos(t) - Z * math.sin(t), Y * math.sin(t) + Z * math.cos(t)
+        return 960 + f * X / z, 540 + f * v / z
+
+    meta = {"W": 1920, "H": 1080, "hfov": 70.0, "player_height_m": 1.78}
+    gm = TiltedGround(meta, {"gp": [person / high, 540 - f * math.tan(t)], "fl": f})
+    for X, Z in ((0, 20), (8, 12), (-20, 45), (15, 70)):
+        got = gm.to_ground(*pixel(X, high, Z))
+        assert got == pytest.approx((X, Z), rel=0.01, abs=0.05)
+        assert gm.from_ground(*got) == pytest.approx(pixel(X, high, Z), abs=0.5)
+
+
+def test_marking_with_keys_and_clicks(tmp_path):
+    path = str(tmp_path / "m.csv")
+    events = [{"event": "whistle", "event_s": t, "look_s": t - 1} for t in (5.0, 12.0, 20.0)]
+    mk = Marker(events, [], 900, 30.0, on_ground=lambda f, x, y: y > 100, save=lambda m: save_marks(path, m))
+    assert mk.frame == 120                                           # 1 s before the whistle
+    mk.key("j"); mk.key("d")
+    assert mk.frame == 106
+    mk.click(50, 40)
+    assert mk.mark is None and mk.note                               # in the sky
+    mk.click(500, 600)
+    mk.click(510, 610)                                               # a second click moves the mark
+    mk.key("\r"); mk.key("x")
+    assert mk.i == 2 and not mk.done
+    mk.key("q")
+    saved = load_marks(path)
+    assert [(m["event"], m["spot"], m["no_call"]) for m in saved] == [("whistle", (510, 610), False), ("whistle", None, True)]
+    assert saved[0]["time_s"] == pytest.approx(106 / 30, abs=0.001)
+    assert Marker(events, saved, 900, 30.0).i == 2                   # carries on where it was left
+
+
+def test_marks_replace_the_ball():
+    meta, frames = match(ball=[960, 450, 0])
+    events = [{"event": "whistle", "event_s": 0.8, "look_s": 0.5}]
+    call, = judge_calls(meta, frames, CFG, events=events)
+    assert call["event"] == "whistle" and "assumed" in call["incident"] and call["credibility"] > 80
+    mark = {"event": "whistle", "event_s": 0.8, "time_s": 0.5, "spot": (960, 1000), "no_call": False}
+    call, = judge_calls(meta, frames, CFG, events=events, marks=[mark])
+    assert call["incident"] == "marked" and call["credibility"] == 0
+    assert judge_calls(meta, frames, CFG, events=events, marks=[dict(mark, spot=None, time_s=None, no_call=True)]) == []
+
+
+def test_a_marked_place_follows_the_camera():
+    meta, frames = match(ball=None)
+    frames = [dict(f, cam=[1, 0, 5.0 * i, 0, 1, 0]) for i, f in enumerate(frames)]
+    assert moved(frames, 0, 10, (500, 600)) == pytest.approx([450, 600])

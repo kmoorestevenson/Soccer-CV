@@ -9,6 +9,7 @@ import os
 import shutil
 import subprocess
 import sys
+from collections import Counter
 from pathlib import Path
 
 import cv2
@@ -16,13 +17,14 @@ import numpy as np
 
 from soccer_active_play import pipeline as active_play
 from soccer_active_play.camera import apply
-from soccer_active_play.ground import GroundModel
 from soccer_active_play.pipeline import Progress, load_analysis, open_video
 
 from . import orientation as ori
-from .calibration import calibrate
-from .credibility import angle_score, credibility, proximity_score
+from . import field
+from .calibration import TiltedGround, calibrate, sample_step
+from .credibility import angle_score, credibility, proximity_score, sight_factor
 from .drawing import draw_frame, frame_size
+from .marking import mark_of
 from .visibility import NOT_IN_VIEW, ViewConfig, status, view_label
 
 BALL_MAX_GAP = 8        # accept a coasting ball for this many frames, as Active Play does
@@ -32,17 +34,14 @@ OFFICIALS = ("REF", "AR1", "AR2")
 MIN_ASSISTANT_S = 0.8   # an assistant has to be found for at least this long
 MAX_RUN_YD_S = 8.0
 CARD_S = 3.0            # how long the call card stays on screen
+TAG_S = 1.5             # ... and the tag of a whistle
+POSSESSION_S = 3.0      # possession and the way of the attack are read over this long before the incident
 CALL_WINDOW_S = 0.5     # a call is judged on the frames this close to the incident
 
 
 # ------------------------------------------------------------------ geometry helpers
 def ground_of(meta, rec):
-    if not rec["gp"]:
-        return None
-    gm = GroundModel(meta["W"], meta["H"], meta["hfov"], meta["player_height_m"], k=rec["gp"][0], y0=rec["gp"][1])
-    if rec.get("fl"):  # measured zoom of this frame instead of the assumed --hfov
-        gm.f = rec["fl"]
-    return gm
+    return TiltedGround(meta, rec) if rec["gp"] else None
 
 
 def foot(box):
@@ -53,6 +52,11 @@ def cam_matrix(rec):
     C = np.eye(3)
     C[:2] = np.array(rec["cam"]).reshape(2, 3)
     return C
+
+
+def moved(frames, a, b, px):
+    """The place at pixel px of frame a, as a pixel of frame b, following the camera."""
+    return apply(np.linalg.inv(cam_matrix(frames[b])), apply(cam_matrix(frames[a]), [px]))[0].tolist()
 
 
 # ------------------------------------------------------------------ analyze
@@ -254,6 +258,9 @@ def analyze(video, out_path, detector=None, pose=None, players_from=None, hfov=7
         meta, frames = active_play.analyze(video, detector, out_path, hfov, player_height_m, max_frames, quiet)
     if not calibrate(video, meta, frames, quiet):
         sys.stderr.write(f"camera barely moves, zoom not measured: assuming --hfov {meta['hfov']:g}\n")
+    meta["halfway"] = field.find_halfway(video, frames, lambda rec: ground_of(meta, rec), sample_step(meta["fps"]))
+    if not meta["halfway"]:
+        sys.stderr.write("halfway line not found: calls need --third\n")
     people = find_officials(meta, frames, lambda paths: shirt_colours(video, paths))
     cap, *_ = open_video(video)
     bar, kps = Progress(len(frames), "ref pose", quiet=quiet), {name: [] for name in people}
@@ -300,7 +307,7 @@ def same_person(a, b):
 def view_state(meta, rec, cfg: ViewConfig, spot_px=None):
     """What every official can see in one frame, or None when no official has a known facing direction.
 
-    {'gm', 'officials': {name: {'ref', 'facing', 'box', 'people', 'players', 'spot'}}}
+    {'gm', 'thirds', 'marked', 'officials': {name: {'ref', 'facing', 'box', 'people', 'players', 'spot'}}}
     spot_px: pixel position of the incident; defaults to the ball.
     """
     gm = ground_of(meta, rec)
@@ -316,7 +323,9 @@ def view_state(meta, rec, cfg: ViewConfig, spot_px=None):
             spot = None  # a ball in the air or among the spectators: its place on the ground is not known
     views = {name: official_view(gm, o, everybody, spot, spot_px, cfg)
              for name, o in rec["officials"].items() if o["facing"]}
-    return {"gm": gm, "officials": views} if views else None
+    if not views:
+        return None
+    return {"gm": gm, "officials": views, "marked": not from_ball, "thirds": field.third_lines(meta, rec, cfg.pitch_length_yd)}
 
 
 def official_view(gm, official, everybody, spot, spot_px, cfg):
@@ -333,9 +342,7 @@ def official_view(gm, official, everybody, spot, spot_px, cfg):
         # the people in the incident are what the official has to see, not what blocks it
         block = [o for _, o in others if math.dist(o, spot) > 1.0]
         label, clear, off, dist = status(pos, facing, spot, block, cfg)
-        view["spot"] = {"px": list(spot_px), "pos": spot, "label": label, "clear": clear, "off": off, "dist": dist,
-                        "angle_score": angle_score(off, cfg.fov_deg), "proximity_score": proximity_score(dist),
-                        "credibility": credibility(off, dist, cfg.fov_deg)}
+        view["spot"] = {"px": list(spot_px), "pos": spot, "label": label, "clear": clear, "off": off, "dist": dist}
     return view
 
 
@@ -349,54 +356,114 @@ def whistle_times(video):
     return [e["start"] for e in detect_whistles(extract_audio(video, 16000), 16000)]
 
 
-def judge_call(meta, frames, t, cfg: ViewConfig, spot_px=None):
+def find_events(video, meta, frames, lag=WHISTLE_LAG_S):
+    """The stoppages: for now, every whistle in the audio. look_s: about when the incident was."""
+    return [{"event": "whistle", "event_s": round(w, 2), "look_s": max(w - lag, 0.0)}
+            for w in whistle_times(video) if w < len(frames) / meta["fps"]]
+
+
+def read_attack(meta, frames, first, last, spots_px):
+    """Way the team on the ball attacks (+1 right, -1 left, None when not known), from the frames first..last.
+
+    Possession decides when one team clearly has the ball; in a duel or a scramble, the way the ball has travelled does.
+    """
+    votes, xs = Counter(), []
+    for rec, px in zip(frames[first:last + 1], spots_px[first:last + 1]):
+        gm = ground_of(meta, rec)
+        if gm is None or px is None or px[1] <= gm.y0 + 2 / gm.k:
+            continue
+        at = gm.to_ground(*px)
+        votes[field.team_on_ball(teams_on_ground(gm, rec), at)] += 1
+        if meta.get("halfway"):
+            xs.append(field.pitch_x(meta, rec, at))
+    votes.pop(None, None)
+    team, n = votes.most_common(1)[0] if votes else (None, 0)
+    if n < 3 or n < 0.75 * sum(votes.values()):
+        team = None
+    right = field.right_hand_team(meta, frames, lambda rec: ground_of(meta, rec))
+    if team is None or right is None:
+        return field.ball_run(xs)
+    return -1 if team == right else 1
+
+
+def teams_on_ground(gm, rec):
+    return [(gm.to_ground(*foot(p[1:5])), p[5], p[6]) for p in rec["players"]]
+
+
+def judge_call(meta, frames, t, cfg: ViewConfig, spot_px=None, attack=None, third=None):
     """Main referee's view of the incident at time t (s): medians over the frames within CALL_WINDOW_S.
 
-    spot_px is a pixel in the frame at time t; it is moved with the camera in the frames around it.
+    spot_px is a pixel in the frame at time t; it is moved with the camera in the frames around it. attack ('left' /
+    'right', the way the team on the ball attacks) and third override what is read from the video.
     """
     fps = meta["fps"]
     mid = int(round(t * fps))
-    call = {"time_s": round(t, 2), "frame": mid, "credibility": None}
+    call = {"time_s": round(t, 2), "frame": mid, "credibility": None,
+            "incident": "ball (assumed)" if spot_px is None else "marked"}
     if not 0 <= mid < len(frames):
         return dict(call, reason="outside the analyzed part of the video")
     half = int(round(CALL_WINDOW_S * fps))
-    spots, no_ref = [], 0
-    for rec in frames[max(mid - half, 0): mid + half + 1]:
-        px = None
+    before, end = max(mid - int(round(POSSESSION_S * fps)), 0), min(mid + half, len(frames) - 1)
+    spots_px = [None] * len(frames)
+    for i in range(before, end + 1):
         if spot_px is not None:
-            px = apply(np.linalg.inv(cam_matrix(rec)), apply(cam_matrix(frames[mid]), [spot_px]))[0].tolist()
-        st = view_state(meta, rec, cfg, px)
+            spots_px[i] = moved(frames, mid, i, spot_px)
+        elif frames[i]["ball"] is not None and frames[i]["ball"][2] <= BALL_MAX_GAP:
+            spots_px[i] = frames[i]["ball"][:2]
+
+    way = {"right": 1, "left": -1}.get(attack) or read_attack(meta, frames, before, mid, spots_px)
+    spots, xs, no_ref = [], [], 0
+    for i in range(max(mid - half, 0), end + 1):
+        rec = frames[i]
+        st = view_state(meta, rec, cfg, spots_px[i] if spot_px is not None else None)
         ref = st and st["officials"].get("REF")
         no_ref += not ref
         if ref and ref["spot"]:
-            spots.append((rec["f"], ref["spot"]))
+            spots.append((i, ref["spot"]))
+            xs.append(field.pitch_x(meta, rec, ref["spot"]["pos"]))
     if len(spots) < 3:
         return dict(call, reason="referee not found or facing unknown" if no_ref > half
-                    else "ball not found: give the incident's position with --spot")
-    med = {k: float(np.median([s[k] for _, s in spots]))
-           for k in ("angle_score", "proximity_score", "clear", "off", "dist")}
+                    else "ball not found: mark the incident (mark) or give --spot" if spot_px is None
+                    else "the marked place is not on the ground")
+
+    unknown = []
+    if third is None and meta.get("halfway"):
+        third = field.third_of(float(np.median(xs)), way, cfg.pitch_length_yd)
+    if third is None:
+        unknown.append("third not known, scored as the middle third: give --third, or --attack left/right")
+    med = {k: float(np.median([s[k] for _, s in spots])) for k in ("clear", "off", "dist")}
+    angle, near = angle_score(med["off"], cfg.fov_deg), proximity_score(med["dist"], third or field.MIDDLE)
     call.update(frame=min(spots, key=lambda s: abs(s[0] - mid))[0],
-                credibility=round(math.sqrt(med["angle_score"] * med["proximity_score"])),
-                angle_score=round(med["angle_score"]), proximity_score=round(med["proximity_score"]),
+                credibility=round(credibility(angle, near, med["clear"])),
+                angle_score=round(angle), proximity_score=round(near), sight_factor=round(sight_factor(med["clear"]), 2),
                 angle_off_deg=round(med["off"]), distance_yd=round(med["dist"], 1),
+                third=third or "", attack={1: "right", -1: "left"}.get(way, ""),
                 clear_pct=round(100 * med["clear"]), line_of_sight=view_label(med["off"], med["clear"], cfg),
-                frames_used=len(spots), reason="")
+                frames_used=len(spots), reason="; ".join(unknown))
+    if spot_px is not None:
+        call["spot_px"] = spots_px[call["frame"]]
     if call["line_of_sight"] == NOT_IN_VIEW:
-        call["reason"] = "incident outside the referee's field of view"
+        call["reason"] = "; ".join(["incident outside the referee's field of view"] + unknown)
     return call
 
 
-def judge_calls(video, meta, frames, cfg, at=None, spot_px=None, lag=WHISTLE_LAG_S):
-    """Calls at the given incident times, or at every whistle (incident taken as `lag` s before it)."""
+def judge_calls(meta, frames, cfg, at=None, spot_px=None, attack=None, third=None, events=(), marks=()):
+    """Calls at the given incident times, or else every marked incident plus every whistle nobody has looked at.
+
+    For such a whistle the incident is taken to be at the ball, a little before it (look_s).
+    """
     if at:
-        return [judge_call(meta, frames, t, cfg, spot_px) for t in at]
-    end = len(frames) / meta["fps"]
-    return [dict(judge_call(meta, frames, max(w - lag, 0.0), cfg), whistle_s=round(w, 2))
-            for w in whistle_times(video) if w < end]
+        return [judge_call(meta, frames, t, cfg, spot_px, attack, third) for t in at]
+    calls = [dict(judge_call(meta, frames, m["time_s"], cfg, m["spot"], attack, third), event=m["event"], event_s=m["event_s"])
+             for m in marks if m["spot"]]
+    calls += [dict(judge_call(meta, frames, e["look_s"], cfg, None, attack, third), event=e["event"],
+                   event_s=e["event_s"])
+              for e in events if mark_of(marks, e["event_s"]) is None]
+    return sorted(calls, key=lambda c: c["event_s"])
 
 
-CALL_FIELDS = ["whistle_s", "time_s", "credibility", "angle_score", "proximity_score", "angle_off_deg", "distance_yd",
-               "line_of_sight", "clear_pct", "frames_used", "reason"]
+CALL_FIELDS = ["event", "event_s", "time_s", "incident", "credibility", "angle_score", "proximity_score", "sight_factor", "angle_off_deg",
+               "distance_yd", "third", "attack", "line_of_sight", "clear_pct", "frames_used", "reason"]
 
 
 def write_calls(path, calls):
@@ -406,7 +473,7 @@ def write_calls(path, calls):
         w.writerows(calls)
 
 
-def call_images(video, meta, frames, calls, cfg, folder, spot_px=None):
+def call_images(video, meta, frames, calls, cfg, folder):
     """One annotated still per scored call."""
     os.makedirs(folder, exist_ok=True)
     cap, *_ = open_video(video)
@@ -418,7 +485,7 @@ def call_images(video, meta, frames, calls, cfg, folder, spot_px=None):
         ok, img = cap.read()
         if not ok:
             continue
-        img = draw_frame(img, view_state(meta, frames[c["frame"]], cfg, spot_px), cfg, c)
+        img = draw_frame(img, view_state(meta, frames[c["frame"]], cfg, c.get("spot_px")), cfg, c)
         paths.append(os.path.join(folder, f"call_{c['time_s']:.2f}s.jpg"))
         cv2.imwrite(paths[-1], img)
     cap.release()
@@ -426,7 +493,7 @@ def call_images(video, meta, frames, calls, cfg, folder, spot_px=None):
 
 
 # ------------------------------------------------------------------ render
-def render(video, meta, frames, out_path, cfg: ViewConfig, calls=(), csv_path=None, quiet=False):
+def render(video, meta, frames, out_path, cfg: ViewConfig, calls=(), csv_path=None, quiet=False, events=()):
     cap, fps, W, H = open_video(video)
     tmp = out_path + ".tmp.mp4"
     vw = cv2.VideoWriter(tmp, cv2.VideoWriter_fourcc(*"mp4v"), fps, frame_size(W, H))
@@ -435,10 +502,13 @@ def render(video, meta, frames, out_path, cfg: ViewConfig, calls=(), csv_path=No
         ok, img = cap.read()
         if not ok:
             break
-        st = view_state(meta, rec, cfg)
         t = rec["f"] / fps
-        shown = [c for c in calls if c["credibility"] is not None and 0 <= t - c.get("whistle_s", c["time_s"]) < CARD_S]
-        vw.write(draw_frame(img, st, cfg, shown[-1] if shown else None))
+        near = min((c for c in calls if c.get("spot_px") and abs(t - c["time_s"]) <= 2 * CALL_WINDOW_S),
+                   key=lambda c: abs(t - c["time_s"]), default=None)  # around a marked incident, that place replaces the ball
+        st = view_state(meta, rec, cfg, near and moved(frames, near["frame"], n - 1, near["spot_px"]))
+        tag = next((e["event"] for e in events if 0 <= t - e["event_s"] < TAG_S), None)
+        shown = [c for c in calls if c["credibility"] is not None and 0 <= t - c.get("event_s", c["time_s"]) < CARD_S]
+        vw.write(draw_frame(img, st, cfg, shown[-1] if shown else None, tag))
         if st:
             rows += [[rec["f"], round(t, 3), name, p["id"], p["role"], p["team"], p["label"], round(100 * p["clear"]),
                       round(p["off"], 1), round(p["dist"], 1)] for name, v in st["officials"].items() for p in v["players"]]

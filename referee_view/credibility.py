@@ -1,31 +1,47 @@
-"""Credibility of a call = angle of view + proximity.
+"""Credibility of a call, 0 to 100.
 
-  angle score      100 when the incident is within 15 deg of the centre of view, falling to 0 at the edge of the cone
-  proximity score  100 within 11 yd (10 m), falling to 0 at 44 yd (40 m)
-  credibility      sqrt(angle x proximity), so a poor angle is not made up for by being close, or the other way round
+    credibility = angle^0.6 x proximity^0.4 x line of sight
 
-Whether somebody blocked the line of sight is reported next to the score and is not part of it.
+  angle          the biggest part. 100 when the incident is within 15 deg of the centre of view, 0 at the edge of the cone
+  proximity      how close the referee was, against how close they should be. That depends on the third the ball is in,
+                 seen from the team on the ball:
 
-These curves are a starting point, not fitted to real decisions. The score rates how good the referee's view was, not
+                                    100 within    0 from
+                   attacking third    18 yd        40 yd
+                   middle third       22 yd        50 yd
+                   defensive third    26 yd        60 yd
+  line of sight  1 with a clear view, down to 0.3 when the incident was completely hidden. In Johansen & Erikstad (2021)
+                 27% of decisions were right with a poor insight against 86% with a good one, a ratio of 0.3
+
+Angle and proximity multiply, so a call on something the referee was not facing scores 0 however close they stood.
+All numbers are a starting point, not fitted to real decisions. The score rates how good the referee's view was, not
 whether the call was right.
 """
 from __future__ import annotations
 
-import math
-
 import numpy as np
 
+from .field import ATTACKING, DEFENSIVE, MIDDLE
+
+ANGLE_WEIGHT = 0.6
 FULL_ANGLE_DEG = 15.0
-FULL_DIST_YD, ZERO_DIST_YD = 11.0, 44.0
+DISTANCES_YD = {ATTACKING: (18.0, 40.0), MIDDLE: (22.0, 50.0), DEFENSIVE: (26.0, 60.0)}  # full score within, zero from
+HIDDEN_FACTOR = 0.3
 
 
 def angle_score(off_deg, fov_deg=120.0):
     return float(100 * np.clip((fov_deg / 2 - off_deg) / (fov_deg / 2 - FULL_ANGLE_DEG), 0, 1))
 
 
-def proximity_score(dist_yd):
-    return float(100 * np.clip((ZERO_DIST_YD - dist_yd) / (ZERO_DIST_YD - FULL_DIST_YD), 0, 1))
+def proximity_score(dist_yd, third=MIDDLE):
+    full, zero = DISTANCES_YD[third]
+    return float(100 * np.clip((zero - dist_yd) / (zero - full), 0, 1))
 
 
-def credibility(off_deg, dist_yd, fov_deg=120.0):
-    return math.sqrt(angle_score(off_deg, fov_deg) * proximity_score(dist_yd))
+def sight_factor(clear):
+    return HIDDEN_FACTOR + (1 - HIDDEN_FACTOR) * float(clear)
+
+
+def credibility(angle, proximity, clear=1.0):
+    """angle, proximity: scores 0..100; clear: share 0..1 of the incident with an open line of sight."""
+    return angle ** ANGLE_WEIGHT * proximity ** (1 - ANGLE_WEIGHT) * sight_factor(clear)

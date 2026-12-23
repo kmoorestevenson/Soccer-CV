@@ -15,6 +15,7 @@ COL_OFFICIAL = {"REF": (255, 200, 40), "AR1": (40, 150, 255), "AR2": (235, 90, 2
 NAMES = {"REF": "Referee", "AR1": "Assistant 1", "AR2": "Assistant 2"}
 COL_LABEL = {SEEN: (120, 230, 120), PARTLY: (0, 215, 255), HIDDEN: (60, 60, 240), NOT_IN_VIEW: (170, 170, 170)}
 COL_SPOT, COL_OFF, COL_PLAYER = (255, 255, 255), (92, 92, 92), (225, 225, 225)
+COL_THIRD = (150, 255, 255)
 PANEL, GREY = (32, 32, 32), (175, 175, 175)
 FONT = cv2.FONT_HERSHEY_SIMPLEX
 STEP = 4  # the on-pitch overlay is worked out on every 4th pixel
@@ -40,11 +41,10 @@ def _overlay_on_pitch(img, st, cfg):
     H, W = img.shape[:2]
     gm = st["gm"]
     y, x = np.mgrid[STEP // 2:H:STEP, STEP // 2:W:STEP].astype(float)
-    h = gm.k * (y - gm.y0)
-    ok = h > 4
-    h = np.where(ok, h, 1.0)
+    ok = gm.k * (y - gm.y0) > 4
+    X, Z = gm.to_ground(x, y)
     for name, v in reversed(st["officials"].items()):  # the referee on top
-        cls = classify(v["ref"], v["facing"], v["people"], (x - gm.cx) * gm.Hp / h, gm.f * gm.Hp / h, cfg)
+        cls = classify(v["ref"], v["facing"], v["people"], X, Z, cfg)
         cls[~ok] = OUTSIDE
         _tint(img, cv2.resize(cls, (W, H), interpolation=cv2.INTER_NEAREST), COL_OFFICIAL[name], 0.32)
 
@@ -63,8 +63,7 @@ def _map(st, cfg, size):
     py, px = np.mgrid[:size, :size].astype(float)
     X, Z = rx + (px - size / 2) / s, rz - (py - size / 2) / s
     # ground the camera does not show: nothing is known about who is there
-    h = gm.f * gm.Hp / np.maximum(Z, 0.5)
-    u, v = gm.cx + X * h / gm.Hp, gm.y0 + h / gm.k
+    u, v = gm.from_ground(X, Z)
     off = (Z < 0.5) | (u < 0) | (u >= 2 * gm.cx) | (v >= gm.H) | (v < 0)
     m[off] = (44, 44, 44)
     for name, o in reversed(st["officials"].items()):
@@ -78,6 +77,8 @@ def _map(st, cfg, size):
     for r in (10, 20, 30):
         cv2.circle(m, (size // 2, size // 2), int(r * s), (120, 130, 120), 1, cv2.LINE_AA)
         _text(m, f"{r}", size / 2 + 3, size / 2 + r * s - 3, 0.38, (180, 190, 180))
+    for line in st["thirds"]:
+        cv2.polylines(m, [np.array([at(q) for q in line], np.int32)], False, COL_THIRD, 2, cv2.LINE_AA)
     main = _main(st)[1]
     for p in main["players"]:
         cv2.circle(m, at(p["pos"]), 5, (20, 20, 20), -1, cv2.LINE_AA)
@@ -114,7 +115,7 @@ def _panel(st, cfg, call, w, h):
     pad = int(14 * u)
     size = w - 2 * pad
     _text(p, "Officials' view from above", pad, 34 * u, 0.70 * u)
-    _text(p, "Rings every 10 yards", pad, 58 * u, 0.48 * u, GREY)
+    _text(p, "Rings every 10 yards. Yellow: thirds of the pitch", pad, 58 * u, 0.48 * u, GREY)
     y = int(72 * u)
     if st is None:
         _text(p, "Referee or facing not found", pad, y + 30 * u, 0.6 * u, GREY)
@@ -137,7 +138,7 @@ def _panel(st, cfg, call, w, h):
     y += int(34 * u)
     if st is not None and "REF" in st["officials"]:
         s = st["officials"]["REF"]["spot"]
-        _text(p, "Ball for the referee", pad, y, 0.50 * u, GREY)
+        _text(p, "Marked incident for the referee" if st["marked"] else "Ball for the referee", pad, y, 0.50 * u, GREY)
         if s is None:
             _text(p, "ball not found", pad, y + 26 * u, 0.62 * u)
         else:
@@ -153,21 +154,30 @@ def _call_card(p, call, x, y, u):
     _text(p, "Call credibility", x, y + 38 * u, 0.70 * u)
     _text(p, f"{call['credibility']} / 100", x + 220 * u, y + 40 * u, 0.95 * u, COL_OFFICIAL["REF"], 2)
     los = call["line_of_sight"]
-    clear = "outside view" if los == NOT_IN_VIEW else f"{los}, {call['clear_pct']}% clear"
+    clear = "outside view" if los == NOT_IN_VIEW else f"{los}, {call['clear_pct']}%"
+    marked = call["incident"] == "marked"
     for i, (name, value, note, col) in enumerate([
+            ("Incident", "", "marked by hand" if marked else "assumed at the ball", COL_SPOT if marked else COL_LABEL[PARTLY]),
             ("Angle of view", f"{call['angle_score']}", f"{call['angle_off_deg']} deg off centre", COL_SPOT),
             ("Proximity", f"{call['proximity_score']}", f"{call['distance_yd']:.0f} yd away", COL_SPOT),
-            ("Line of sight", "", clear, COL_LABEL[los])]):
-        yy = y + (76 + 30 * i) * u
+            ("  third", "", call["third"] or "not known", COL_SPOT),
+            ("  attack", "", f"towards the {call['attack']}" if call["attack"] else "not known", COL_SPOT),
+            ("Line of sight", f"x{call['sight_factor']:.2f}", clear, COL_LABEL[los])]):
+        yy = y + (76 + 29 * i) * u
         _text(p, name, x, yy, 0.55 * u, GREY)
         _text(p, value, x + 150 * u, yy, 0.55 * u, thick=2)
-        _text(p, note, x + (200 if value else 150) * u, yy, 0.55 * u, col)
+        _text(p, note, x + 205 * u, yy, 0.52 * u, col)
 
 
-def draw_frame(img, st, cfg, call=None):
-    """Annotated copy of one frame with the side panel. st: pipeline.view_state(...) or None."""
+def draw_frame(img, st, cfg, call=None, tag=None):
+    """Annotated copy of one frame with the side panel. st: pipeline.view_state(...) or None. tag: shown in the corner, e.g. whistle."""
     if st is not None:
         _overlay_on_pitch(img, st, cfg)
+        for line in st["thirds"]:
+            line = line[line[:, 1] > 6]
+            u, v = st["gm"].from_ground(line[:, 0], line[:, 1])
+            for k in range(0, len(line) - 1, 2):  # dashed: these lines are not painted on the pitch
+                cv2.line(img, (int(u[k]), int(v[k])), (int(u[k + 1]), int(v[k + 1])), COL_THIRD, 3, cv2.LINE_AA)
         for name, v in st["officials"].items():
             col = COL_OFFICIAL[name]
             x1, y1, x2, y2 = [int(c) for c in v["box"]]
@@ -179,5 +189,10 @@ def draw_frame(img, st, cfg, call=None):
         if spot:
             cv2.circle(img, tuple(int(c) for c in spot["px"]), 11, COL_SPOT, 2, cv2.LINE_AA)
     H, W = img.shape[:2]
+    if tag:
+        s = H / 1080
+        (tw, th), _ = cv2.getTextSize(tag.upper(), FONT, 1.2 * s, 2)
+        cv2.rectangle(img, (int(24 * s), int(24 * s)), (int(56 * s) + tw, int(56 * s) + th), COL_LABEL[PARTLY], -1)
+        _text(img, tag.upper(), 40 * s, 40 * s + th, 1.2 * s, (0, 0, 0), 2)
     w, h = frame_size(W, H)
     return np.hstack([img[:h], _panel(st, cfg, call, w - W, h)])
