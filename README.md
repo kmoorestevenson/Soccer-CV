@@ -16,7 +16,7 @@ bundled YOLO model (`weights.pt`) to find players, goalkeepers, referees and the
 |---|---|---|
 | Active Play | In progress | Works end to end; scored on a synthetic clip and tested on real VEO footage. Ball detection on real footage is the weak spot (misses about two thirds of visible balls; white boots read as balls). Next: zoom-aware yard scale, fine-tune on labeled VEO frames. |
 | Referee View | In progress | View cone, blocked areas, top-down map and call credibility (angle, proximity by third, line of sight) work on real VEO clips; incidents can be marked by hand at each whistle. Body orientation only (no head turn). The score is a starting point, not fitted to real decisions. Later, once the ball is found reliably: defensive pressure, and stoppages other than whistles. |
-| Stoppages | In progress | Whistle detection and rule-based categories work; labeling, cue extraction and a match-grouped baseline trainer are in place. Categories are still rule-based guesses, not a model trained on real matches. |
+| Stoppages | In progress | A stoppage is the referee's whistle for now. Whistle detection finds every clear whistle in the 21 project clips (Foul-42 has none); rule-based categories work; labeling, cue extraction and a match-grouped baseline trainer are in place. Categories are still rule-based guesses, not a model trained on real matches. |
 
 ## Repo layout
 
@@ -25,7 +25,7 @@ weights.pt              YOLO26m soccer fine-tune (Git LFS): 0 ball, 1 goalkeeper
 requirements.txt        dependencies for both tools
 soccer_active_play/     Active Play package  (python -m soccer_active_play ...)
 referee_view/           Referee View package  (python -m referee_view ...)
-tests/                  checks for Referee View (python -m pytest tests)
+tests/                  checks for Referee View and whistle detection (python -m pytest tests)
 tools/                  synthetic test clip generator and scorer for Active Play; test_from_link.py + fetch_clip.py (test models on a Hudl/VEO link)
 stoppage_detection/     Stoppage scripts      (run from inside this folder)
 ```
@@ -344,14 +344,18 @@ video  ->  YOLO people + ball  ->  ByteTrack ids  ->  ball search + gap bridging
 ```
 
 #### 1. Whistle detection (`whistle_timestamps.py`)
-Extracts the audio with ffmpeg and looks for loud, narrow-band energy at 2000-4500 Hz. A frame counts as a whistle only if it is:
+Extracts the audio with ffmpeg and looks for the sound of a pealess referee whistle (Fox 40 type): **two steady tones side by side**, typically around 3600 and 4000 Hz. A sound counts as a whistle only if:
 
-- **tonal**: one strong peak well above the rest of the band (crowd noise is broadband),
-- **loud**: well above the clip's background level,
-- **pure**: most of the band's energy sits at one line (speech is a ladder of harmonics),
-- **not low-heavy**: speech is dominated by low frequencies.
+- **two tones hold their pitch** together for at least 0.22 s, both between 2850 and 4400 Hz and 200-800 Hz apart,
+- **both stand out** from the frequencies around them. Loudness does not matter, so distant whistles count; when there is shouting at the same moment they have to stand out more,
+- **nothing continues the pattern below them**: a voice is a ladder of evenly spaced harmonics, a whistle is not.
 
-Nearby whistle frames are merged (bridging the trill of a pea whistle), and events that are too short or whose pitch wanders are dropped. Thresholds are tunable from the command line (`--prom-db`, `--loud-db`, `--min-purity`, ...).
+| Audio (whistles marked by eye on spectrograms) | Before | Now |
+|---|---|---|
+| 21 project clips, 22 whistles, one of them in three clips (used for tuning) | 4 found, 32 false alarms | 22 found, 1 false alarm |
+| 15 min of a Hudl match, 22 whistles (not used for tuning) | 13 found, 85 false alarms | 16 found, 1 false alarm |
+
+The misses are very short chirps and faint, distant whistles; `--min-strength 9` finds a few more of them at the cost of more false alarms. It cannot tell the match referee's whistle from one on the next field. A pea whistle has a single tone and is not found by default: `--single-tone` runs the original detector for those.
 
 #### 2. Detection and tracking (`pipeline.py`)
 For each frame, one YOLO pass finds people and ball candidates. People are tracked with ByteTrack. The pipeline also records the per-frame cues used for classification: players lying on the ground, opposing players in contact, whether the referee is on screen, and the ball position.
