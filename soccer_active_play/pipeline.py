@@ -75,35 +75,38 @@ def draw_timeline(img, frac, h=6):
 # ------------------------------------------------------------------ analyze
 class ScreenOverlayFilter:
     """Drops "balls" that are part of an on-screen overlay, such as the VEO watermark, whose round letter the model
-    reads as a ball. An overlay sits at the same screen spot while the camera pans, so its position on the pitch keeps
-    moving; a real ball that sits still on screen (a set piece) also sits still on the pitch. A screen cell (plus its
-    neighbours) is marked once it holds a ball in >= min_frac of the last `window` frames while those detections'
-    pitch positions are spread over > min_pitch_px."""
+    reads as a ball. An overlay is detected at the same pixel (within a few px) while the camera pans, so its position
+    on the pitch keeps moving. A follow-cam keeps the real ball near the centre, but it drifts tens of px, and a ball
+    that sits still on screen for long (a set piece) also sits still on the pitch. A spot is marked once >= min_frac of
+    the last `window` frames had a ball within `tol` px of it while those hits are spread over > min_pitch_px on the
+    pitch; balls within 2 * tol px of a marked spot are dropped from then on."""
 
-    def __init__(self, cell=16, window=150, min_frac=0.3, min_pitch_px=80):
-        self.cell, self.window, self.min_hits, self.min_pitch_px = cell, window, int(window * min_frac), min_pitch_px
-        self.hist = deque()  # (frame index, cell, pitch x, pitch y)
-        self.bad = set()
+    def __init__(self, window=150, min_frac=0.15, tol=4.0, min_pitch_px=80):
+        self.window, self.min_hits, self.tol, self.min_pitch_px = window, int(window * min_frac), tol, min_pitch_px
+        self.hist = deque()  # (frame index, screen x, screen y, pitch x, pitch y)
+        self.bad = []        # marked screen spots
 
-    def _cell(self, d):
-        return (int((d.box[0] + d.box[2]) / 2 // self.cell), int((d.box[1] + d.box[3]) / 2 // self.cell))
+    def _is_bad(self, x, y):
+        return any(abs(x - bx) <= 2 * self.tol and abs(y - by) <= 2 * self.tol for bx, by in self.bad)
 
     def update(self, i, balls, C):
         while self.hist and self.hist[0][0] <= i - self.window:
             self.hist.popleft()
+        keep = []
         for d in balls:
-            c = self._cell(d)
-            px, py = apply(C, [((d.box[0] + d.box[2]) / 2, (d.box[1] + d.box[3]) / 2)])[0]
-            self.hist.append((i, c, px, py))
-            if c in self.bad:
+            x, y = (d.box[0] + d.box[2]) / 2, (d.box[1] + d.box[3]) / 2
+            if self._is_bad(x, y):
                 continue
-            same = [(h[2], h[3]) for h in self.hist
-                    if abs(h[1][0] - c[0]) <= 1 and abs(h[1][1] - c[1]) <= 1]
+            px, py = apply(C, [(x, y)])[0]
+            self.hist.append((i, x, y, px, py))
+            same = [(h[3], h[4]) for h in self.hist if abs(h[1] - x) <= self.tol and abs(h[2] - y) <= self.tol]
             if len(same) >= self.min_hits:
                 xy = np.array(same)
                 if np.ptp(xy[:, 0]) + np.ptp(xy[:, 1]) > self.min_pitch_px:
-                    self.bad.update((c[0] + dx, c[1] + dy) for dx in (-1, 0, 1) for dy in (-1, 0, 1))
-        return [d for d in balls if self._cell(d) not in self.bad]
+                    self.bad.append((round(x, 1), round(y, 1)))
+                    continue
+            keep.append(d)
+        return keep
 
 
 def open_video(path):
@@ -152,7 +155,7 @@ def analyze(video, detector, out_path, hfov=70.0, player_height_m=1.78, max_fram
     bar.close()
     cap.release()
     meta = {"video": video, "fps": fps, "W": W, "H": H, "hfov": hfov, "player_height_m": player_height_m,
-            "overlay_cells": sorted(overlay.bad)}
+            "overlay_spots": overlay.bad}
     with gzip.open(out_path, "wt") as fh:
         json.dump({"meta": meta, "frames": frames}, fh)
     if not quiet:
