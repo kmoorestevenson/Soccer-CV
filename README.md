@@ -14,19 +14,20 @@ bundled YOLO model (`weights.pt`) to find players, goalkeepers, referees and the
 
 | Feature | Status | Where it stands |
 |---|---|---|
-| Active Play | In progress | Works end to end; scored on a synthetic clip and tested on real VEO footage. Ball detection on real footage is the weak spot (misses about two thirds of visible balls; white boots read as balls). Next: zoom-aware yard scale, fine-tune on labeled VEO frames. |
+| Active Play | In progress | Works end to end; scored on a synthetic clip and tested on real VEO footage. The current model (v4, fine-tuned on labeled match frames) finds more real balls and gets the referee right far more often, but the ball is still the weak spot (white boots and socks read as balls). Next: zoom-aware yard scale (Referee View already measures zoom per frame), and training frames from more matches and kit colours. |
 | Referee View | In progress | View cone, blocked areas, top-down map and call credibility (angle, proximity by third, line of sight) work on real VEO clips; incidents can be marked by hand at each whistle. Body orientation only (no head turn). The score is a starting point, not fitted to real decisions. Later, once the ball is found reliably: defensive pressure, and stoppages other than whistles. |
-| Stoppages | In progress | A stoppage is the referee's whistle for now. Whistle detection finds every clear whistle in the 21 project clips (Foul-42 has none); **the Acme Tornado 635 still needs testing**; rule-based categories work; labeling, cue extraction and a match-grouped baseline trainer are in place. Categories are still rule-based guesses, not a model trained on real matches. |
+| Stoppages | In progress | **Needs a settings change before it works with the current `weights.pt`** (see [Model](#model-weightspt)); finding whistle times is not affected. A stoppage is the referee's whistle for now. Whistle detection finds every clear whistle in the 21 project clips (Foul-42 has none); **the Acme Tornado 635 still needs testing**; rule-based categories work; labeling, cue extraction and a match-grouped baseline trainer are in place. Categories are still rule-based guesses, not a model trained on real matches. |
+| Model testing and training images | Working | `test_from_link.py` compares models on a stretch of a shared Hudl link, no account needed (VEO links not yet confirmed on a real one). `extract_frames.py` turns clips into training images; its `--prelabel` boxes get the wrong class names with the current `weights.pt` (see [Model](#model-weightspt)). |
 
 ## Repo layout
 
 ```
-weights.pt              YOLO26m soccer fine-tune (Git LFS): 0 ball, 1 goalkeeper, 2 player, 3 referee
-requirements.txt        dependencies for both tools
+weights.pt              YOLO26m soccer fine-tune, v4 (Git LFS): 0 GoalKeeper, 1 Players, 2 Referee, 3 ball
+requirements.txt        dependencies for all tools
 soccer_active_play/     Active Play package  (python -m soccer_active_play ...)
 referee_view/           Referee View package  (python -m referee_view ...)
 tests/                  checks for Referee View and whistle detection (python -m pytest tests)
-tools/                  synthetic test clip generator and scorer for Active Play; test_from_link.py + fetch_clip.py (test models on a Hudl/VEO link)
+tools/                  synthetic test clip generator and scorer for Active Play; test_from_link.py + fetch_clip.py (test models on a Hudl/VEO link); extract_frames.py (training images)
 stoppage_detection/     Stoppage scripts      (run from inside this folder)
 ```
 
@@ -41,13 +42,21 @@ pip install -r requirements.txt
 - Python 3. `numpy<2` and `supervision<0.31` are pinned on purpose (the stoppage tool uses `sv.ByteTrack`).
 - **ffmpeg** on your `PATH`: required for whistle detection, optional for Active Play (H.264 output).
 - `onnxruntime` is only needed to run Active Play with an `.onnx` export; `scikit-learn` only for `train_baseline.py`.
-- A GPU helps a lot. On CPU, Active Play analysis runs at roughly 1 s per frame.
+- A GPU helps a lot. On CPU, Active Play analysis runs at roughly 1.5-2 s per frame.
 
 ## Model (`weights.pt`)
 
-Ultralytics **YOLO26m**, fine-tuned for soccer: classes `0 ball, 1 goalkeeper, 2 player, 3 referee`, trained at imgsz 640
-with ultralytics 8.4.55 (AGPL-3.0). It is an end-to-end (NMS-free) model, so ONNX exports have output `[1, 300, 6]`;
+Ultralytics **YOLO26m**, fine-tuned for soccer (v4, December 2026): classes `0 GoalKeeper, 1 Players, 2 Referee, 3 ball`,
+trained at imgsz 1280 with ultralytics 8.4.55 (AGPL-3.0). It is an end-to-end (NMS-free) model, so ONNX exports have output `[1, 300, 6]`;
 both that and the classic `[1, 4+nc, N]` layout are handled by Active Play.
+
+**The class order changed with v4** (it was `0 ball, 1 goalkeeper, 2 player, 3 referee`). Active Play and Referee View read
+the class names from the model, so they are fine. Two places still assume the old order:
+
+- **Stoppages**: `stoppage_detection/config.py` has `PERSON_IDS = [1, 2, 3]` and `BALL_IDS = [0]`, so goalkeepers are taken
+  for the ball and balls for people. Set `PERSON_IDS = [0, 1, 2]` and `BALL_IDS = [3]` to use v4.
+- **`tools/extract_frames.py --prelabel`**: writes v4's class numbers next to the old class names in `data.yaml`. Change the
+  names there to `0 GoalKeeper, 1 Players, 2 Referee, 3 ball` before importing the labels.
 
 ### Making training images from your own clips
 
@@ -80,7 +89,7 @@ python -m soccer_active_play analyze match.mp4 --weights weights.pt -o match.ana
 #    optionally force CPU with --device cpu; use --device 0 only when CUDA is available
 #    optional: export once for CPU/onnxruntime use, then pass the .onnx instead
 python -m soccer_active_play export weights.pt --imgsz 1280
-#    tune: --imgsz 640|960|1280 (model trained at 640), --ball-conf 0.10, --player-conf 0.35,
+#    tune: --imgsz 640|960|1280 (model trained at 1280), --ball-conf 0.10, --player-conf 0.35,
 #          --ball-fallback-imgsz 640 (second ball-only pass when the first finds none; 0 = off),
 #          --ball-tiles (extra native-res tile pass; slow, added little on real VEO footage)
 #    no weights yet (clean footage / testing only):  --detector color
@@ -155,10 +164,20 @@ VEO/HUDL footage. See below for real-footage results.
 
 Goalkeepers count as players for Active Play.
 
-First real-clip test (62 s VEO follow-cam clip, first 30 s): the model finds the ball in only about a third of the
-frames where it is visible, and misses it in zoomed-in shots at `--imgsz 1280` (the 640 fallback pass catches many of
-those). White boots are still a common false ball. The yard scale along the depth axis is off at the default `--hfov 70`
-(about 42 fits that VEO view) and drifts with zoom. Fine-tuning on labelled VEO frames is the real fix for recall.
+Ball results with the current model (v4), estimated by checking samples of its detections by eye:
+
+| Clip | Frames where the real ball is found | Ball detections that are right |
+|---|---|---|
+| Foul-24 | ~39% | ~70% |
+| Foul-44 | ~64% | ~95% |
+| clip-2, first 30 s (probably in the training data) | ~50% | ~80% |
+
+On these three clips the referee and goalkeeper boxes were right in most samples. On a Hudl match the model had never seen it
+was weaker: the referee was right in 7 of 12 and 11 of 12 samples in two stretches, and in none of 12 in a third with other
+teams, where outfield players in yellow were labeled goalkeepers. White boots and socks are still the most common false ball.
+
+The yard scale along the depth axis is off at the default `--hfov 70` (about 42 fits the VEO view of clip-2) and drifts with
+zoom. Referee View measures the zoom per frame; Active Play does not use that yet.
 
 ### Testing a model on a Hudl or VEO link
 
@@ -491,7 +510,7 @@ Compares four approaches on identical splits: always guessing the most common la
 
 Things you will most likely need to change:
 
-- `PERSON_IDS`, `BALL_IDS`: class ids in **your** model (defaults: people `[1, 2, 3]`, ball `[0]`).
+- `PERSON_IDS`, `BALL_IDS`: class ids in **your** model (defaults: people `[1, 2, 3]`, ball `[0]`; the current `weights.pt` needs `[0, 1, 2]` and `[3]`).
 - `DETECT_IMGSZ`: full-frame inference size (default 1280).
 - `PERSON_CONF`, `BALL_CONF`: detection thresholds (the ball one is deliberately low).
 - `PIXELS_PER_METER`: calibrate for real speed and distance units.
