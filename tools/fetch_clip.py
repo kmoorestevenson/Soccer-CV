@@ -7,18 +7,18 @@ Supported links
         vcloud.hudl.com/broadcast/embed/<broadcast id>
         any .m3u8 stream link
         Only free broadcasts work (no login, no pay-per-view).
-  VEO   app.veo.co/matches/<match id>/            a shared match link (via yt-dlp: pip install -U yt-dlp)
+  VEO   app.veo.co/matches/<match id>/            a shared match link, no account (via yt-dlp: pip install -U yt-dlp)
   Other anything yt-dlp can download
 
-Hudl games are HLS streams cut into ~4 s pieces, so only the pieces covering --start..--start+--duration are
-downloaded (a 60 s stretch is ~20 MB instead of the whole 2-3 GB game). ffmpeg (on PATH) trims to the exact second.
+Only the stretch is downloaded, never the whole game: Hudl games are HLS streams cut into ~4 s pieces, so only the
+pieces covering --start..--start+--duration are fetched (~20 MB per minute instead of 2-3 GB); a VEO match is one big
+mp4 (~4 GB) that ffmpeg seeks into over HTTP. ffmpeg (on PATH) trims to the exact second.
 """
 import argparse
 import gzip
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -163,29 +163,57 @@ def fetch_hudl(url, start, duration, out_path):
 
 
 # ------------------------------------------------------------------ VEO / anything else
+def _ffmpeg_env():
+    """ffmpeg ignores HTTPS_PROXY; behind a proxy it needs lower-case http_proxy (it tunnels https through it)."""
+    env = dict(os.environ)
+    proxy = env.get("HTTPS_PROXY") or env.get("https_proxy")
+    if proxy and not env.get("http_proxy"):
+        env["http_proxy"] = proxy
+    return env
+
+
+def cut_url(url, start, duration, out_path):
+    """Trim a progressive (mp4) video straight from its URL; ffmpeg fetches only the byte ranges it needs."""
+    cmd = ["ffmpeg", "-v", "error", "-y"]
+    ca = os.environ.get("SSL_CERT_FILE")
+    if ca:
+        cmd += ["-ca_file", ca]
+    cmd += ["-ss", f"{start:.3f}", "-i", url, "-t", f"{duration:.3f}",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-c:a", "aac", str(out_path)]
+    if subprocess.run(cmd, env=_ffmpeg_env()).returncode != 0:
+        raise SystemExit("ffmpeg could not download/trim the video (is ffmpeg on PATH?)")
+
+
 def fetch_ytdlp(url, start, duration, out_path, fmt=None):
+    """VEO shared match links (and anything else yt-dlp knows): yt-dlp finds the video URL, ffmpeg cuts the stretch.
+
+    VEO's follow-cam video is one big mp4 (~4 GB for a full match), and ffmpeg seeks inside it over HTTP, so a
+    60 s stretch costs ~40 MB of download."""
     try:
         import yt_dlp
-        from yt_dlp.utils import download_range_func
     except ImportError:
         raise SystemExit("this link needs yt-dlp: pip install -U yt-dlp")
-    out_path = Path(out_path)
-    opts = {
-        "outtmpl": str(out_path.with_suffix("")) + ".%(ext)s",
-        # VEO lists the follow-cam ("standard") render and sometimes a panorama; the model is trained on follow-cam
-        "format": fmt or "best[format_id!*=panorama][ext=mp4]/best[format_id!*=panorama]/best",
-        "download_ranges": download_range_func(None, [(start, start + duration)]),
-        "force_keyframes_at_cuts": True,
-        "merge_output_format": "mp4",
-    }
+    # VEO lists the follow-cam ("standard") render and sometimes a panorama; the model is trained on follow-cam
+    opts = {"format": fmt or "best[format_id!*=panorama][ext=mp4]/best[format_id!*=panorama]/best", "quiet": True}
     with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(url, download=True)
-        got = Path(ydl.prepare_filename(info))
-    if not got.exists() and got.with_suffix(".mp4").exists():
-        got = got.with_suffix(".mp4")
-    if got != out_path:
-        shutil.move(str(got), out_path)
-    return info.get("title") or ""
+        info = ydl.extract_info(url, download=False)
+    chosen = (info.get("requested_formats") or [info])[0]
+    video_url = chosen.get("url") or info.get("url")
+    if not video_url:
+        raise SystemExit("could not find a video in this link")
+    if chosen.get("protocol", "").startswith("m3u8"):
+        media_url, media_text = pick_variant(video_url)
+        with tempfile.TemporaryDirectory() as tmp:
+            download_hls_range(media_url, media_text, start, duration, out_path, tmp)
+    else:
+        total = info.get("duration")
+        if total and start >= total:
+            raise SystemExit(f"--start is past the end of the video ({total / 60:.1f} min long)")
+        cut_url(video_url, start, duration, out_path)
+    title = info.get("title") or ""
+    dur = f" ({info['duration'] / 60:.0f} min)" if info.get("duration") else ""
+    print(f"{title or 'video'}{dur} -> {out_path}")
+    return title
 
 
 def cut_local(src, start, duration, out_path):
