@@ -73,6 +73,39 @@ def draw_timeline(img, frac, h=6):
 
 
 # ------------------------------------------------------------------ analyze
+class ScreenOverlayFilter:
+    """Drops "balls" that are part of an on-screen overlay, such as the VEO watermark, whose round letter the model
+    reads as a ball. An overlay sits at the same screen spot while the camera pans, so its position on the pitch keeps
+    moving; a real ball that sits still on screen (a set piece) also sits still on the pitch. A screen cell (plus its
+    neighbours) is marked once it holds a ball in >= min_frac of the last `window` frames while those detections'
+    pitch positions are spread over > min_pitch_px."""
+
+    def __init__(self, cell=16, window=150, min_frac=0.3, min_pitch_px=80):
+        self.cell, self.window, self.min_hits, self.min_pitch_px = cell, window, int(window * min_frac), min_pitch_px
+        self.hist = deque()  # (frame index, cell, pitch x, pitch y)
+        self.bad = set()
+
+    def _cell(self, d):
+        return (int((d.box[0] + d.box[2]) / 2 // self.cell), int((d.box[1] + d.box[3]) / 2 // self.cell))
+
+    def update(self, i, balls, C):
+        while self.hist and self.hist[0][0] <= i - self.window:
+            self.hist.popleft()
+        for d in balls:
+            c = self._cell(d)
+            px, py = apply(C, [((d.box[0] + d.box[2]) / 2, (d.box[1] + d.box[3]) / 2)])[0]
+            self.hist.append((i, c, px, py))
+            if c in self.bad:
+                continue
+            same = [(h[2], h[3]) for h in self.hist
+                    if abs(h[1][0] - c[0]) <= 1 and abs(h[1][1] - c[1]) <= 1]
+            if len(same) >= self.min_hits:
+                xy = np.array(same)
+                if np.ptp(xy[:, 0]) + np.ptp(xy[:, 1]) > self.min_pitch_px:
+                    self.bad.update((c[0] + dx, c[1] + dy) for dx in (-1, 0, 1) for dy in (-1, 0, 1))
+        return [d for d in balls if self._cell(d) not in self.bad]
+
+
 def open_video(path):
     cap = cv2.VideoCapture(path)
     if not cap.isOpened():
@@ -84,6 +117,7 @@ def analyze(video, detector, out_path, hfov=70.0, player_height_m=1.78, max_fram
     cap, fps, W, H = open_video(video)
     n_total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or None
     cam, ptr, btr = CameraMotion(), PlayerTracker(), BallTracker()
+    overlay = ScreenOverlayFilter()
     roles = RoleClassifier(trained_roles=getattr(detector, "has_referee", False))
     gm = GroundModel(W, H, hfov, player_height_m)
     total = min(n_total, max_frames) if (n_total and max_frames) else (max_frames or n_total)
@@ -96,7 +130,7 @@ def analyze(video, detector, out_path, hfov=70.0, player_height_m=1.78, max_fram
         dets = detector.detect(frame)
         M, C, cam_ok = cam.update(frame, prev_boxes)
         vis = ptr.update([d for d in dets if d.label != BALL], M, frame)
-        ball = btr.update([d for d in dets if d.label == BALL], M, W)
+        ball = btr.update(overlay.update(i, [d for d in dets if d.label == BALL], C), M, W)
         roles.update(i, ptr.tracks)
         pl = [t for t in vis if t.role == "player"]
         gm.update([t.foot[1] for t in pl], [t.h for t in pl])
@@ -117,7 +151,8 @@ def analyze(video, detector, out_path, hfov=70.0, player_height_m=1.78, max_fram
     bar.update(i)
     bar.close()
     cap.release()
-    meta = {"video": video, "fps": fps, "W": W, "H": H, "hfov": hfov, "player_height_m": player_height_m}
+    meta = {"video": video, "fps": fps, "W": W, "H": H, "hfov": hfov, "player_height_m": player_height_m,
+            "overlay_cells": sorted(overlay.bad)}
     with gzip.open(out_path, "wt") as fh:
         json.dump({"meta": meta, "frames": frames}, fh)
     if not quiet:
