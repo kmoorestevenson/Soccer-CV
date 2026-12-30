@@ -15,6 +15,7 @@ import supervision as sv
 
 import colors
 import config as cfg
+import model_classes
 
 
 def _sample_frames(sources, max_samples, stride):
@@ -36,6 +37,7 @@ class RoleClassifier:
         """source: a video path, or a list of video paths (clips of the same match: kits are the same).
         ask_colors=False skips the startup question about jersey colors."""
         self.model = model
+        self.person_ids = model_classes.person_ids(model)
         self.sample_stride, self.max_samples = sample_stride, max_samples
         self.ref_class_ids = [i for i, n in model.names.items() if "referee" in str(n).lower()]
         self.gk_class_ids = [i for i, n in model.names.items() if "keeper" in str(n).lower()]
@@ -69,7 +71,7 @@ class RoleClassifier:
         for frame in _sample_frames(path, self.max_samples, self.sample_stride):
             det = sv.Detections.from_ultralytics(
                 self.model(frame, imgsz=cfg.DETECT_IMGSZ, conf=0.25, verbose=False)[0])
-            for box in det.xyxy[np.isin(det.class_id, cfg.PERSON_IDS)]:
+            for box in det.xyxy[np.isin(det.class_id, self.person_ids)]:
                 c = colors.dominant_bgr(frame, box)
                 if c is not None:
                     samples.append(colors.lab_of(c))
@@ -89,7 +91,7 @@ class RoleClassifier:
                 self.model(frame, imgsz=cfg.DETECT_IMGSZ, conf=cfg.PERSON_CONF, verbose=False)[0])
             for box, cid in zip(det.xyxy, det.class_id):
                 cid = int(cid)
-                if cid not in cfg.PERSON_IDS or cid in self.ref_class_ids or cid in self.gk_class_ids:
+                if cid not in self.person_ids or cid in self.ref_class_ids or cid in self.gk_class_ids:
                     continue
                 c = colors.dominant_bgr(frame, box)
                 if c is None:

@@ -9,7 +9,8 @@ Samples one frame every --every seconds from each clip, skips frames that look a
                                           neighbouring frames never land on both sides of the split)
       labels/train/<clip>_f000123.txt     only with --prelabel: the current model's guesses, to correct, not trust
       labels/val/...
-      data.yaml                           classes 0 ball, 1 goalkeeper, 2 player, 3 referee (same as weights.pt)
+      data.yaml                           class names: with --prelabel the model's own, in its own order;
+                                          otherwise 0 GoalKeeper, 1 Players, 2 Referee, 3 ball (same as weights.pt)
       frames.csv                          clip, frame number, time, split, and pre-label counts per image
 
 The pre-labels are a starting point for a labeling tool that imports YOLO format (CVAT, Label Studio, Roboflow):
@@ -29,8 +30,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-CLASS_NAMES = ["ball", "goalkeeper", "player", "referee"]
-BALL = 0
+CLASS_NAMES = ["GoalKeeper", "Players", "Referee", "ball"]  # without --prelabel; same as weights.pt
 
 
 def parse_args():
@@ -55,12 +55,13 @@ def thumb(frame):
     return cv2.resize(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), (160, 90), interpolation=cv2.INTER_AREA)
 
 
-def yolo_lines(result, conf, ball_conf):
-    lines, counts = [], [0] * len(CLASS_NAMES)
+def yolo_lines(result, names, conf, ball_conf):
+    """The model's boxes as YOLO label lines, plus how many of each class. names: class names in the model's order."""
+    lines, counts = [], [0] * len(names)
     boxes = result.boxes
     for cls, c, xywhn in zip(boxes.cls.tolist(), boxes.conf.tolist(), boxes.xywhn.tolist()):
         cls = int(cls)
-        if c < (ball_conf if cls == BALL else conf):
+        if c < (ball_conf if "ball" in names[cls].lower() else conf):
             continue
         lines.append(f"{cls} " + " ".join(f"{v:.6f}" for v in xywhn))
         counts[cls] += 1
@@ -69,10 +70,11 @@ def yolo_lines(result, conf, ball_conf):
 
 def main():
     a = parse_args()
-    model = None
+    model, names = None, CLASS_NAMES
     if a.prelabel:
         from ultralytics import YOLO
         model = YOLO(str(a.prelabel))
+        names = [str(model.names[i]) for i in range(len(model.names))]
     for split in ("train", "val"):
         (a.out / "images" / split).mkdir(parents=True, exist_ok=True)
         if model:
@@ -108,9 +110,9 @@ def main():
                    "time_s": round(idx / fps, 2), "split": split}
             if model:
                 res = model.predict(frame, imgsz=a.imgsz, conf=min(a.conf, a.ball_conf), verbose=False)[0]
-                lines, counts = yolo_lines(res, a.conf, a.ball_conf)
+                lines, counts = yolo_lines(res, names, a.conf, a.ball_conf)
                 (a.out / "labels" / split / f"{name}.txt").write_text("\n".join(lines) + ("\n" if lines else ""))
-                row.update({f"n_{c}": k for c, k in zip(CLASS_NAMES, counts)})
+                row.update({f"n_{c}": k for c, k in zip(names, counts)})
             rows.append(row)
             kept += 1
         cap.release()
@@ -118,7 +120,7 @@ def main():
 
     (a.out / "data.yaml").write_text(
         "train: images/train\nval: images/val\nnames:\n"
-        + "".join(f"  {i}: {c}\n" for i, c in enumerate(CLASS_NAMES)))
+        + "".join(f"  {i}: {c}\n" for i, c in enumerate(names)))
     if rows:
         with open(a.out / "frames.csv", "w", newline="") as f:
             w = csv.DictWriter(f, fieldnames=list(rows[0].keys()))

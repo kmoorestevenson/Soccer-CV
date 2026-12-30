@@ -15,12 +15,15 @@ import colors
 import config as cfg
 import drawing
 import metrics
+import model_classes
 import stoppage
 
 
 class MatchAnalyzer:
     def __init__(self, model, fps, roles, ball_finder, stoppages=None, suspect_saver=None):
         self.model = model
+        self.person_ids = model_classes.person_ids(model)
+        self.ball_ids = model_classes.ball_ids(model)
         self.fps = fps
         self.roles = roles                    # roles.RoleClassifier
         self.finder = ball_finder             # ball_finder.BallFinder
@@ -65,8 +68,8 @@ class MatchAnalyzer:
         result = self.model(frame, imgsz=cfg.DETECT_IMGSZ, conf=min(cfg.PERSON_CONF, cfg.BALL_CONF),
                             verbose=False)[0]
         detections = sv.Detections.from_ultralytics(result)
-        is_person = np.isin(detections.class_id, cfg.PERSON_IDS) & (detections.confidence >= cfg.PERSON_CONF)
-        is_ball = np.isin(detections.class_id, cfg.BALL_IDS) & (detections.confidence >= cfg.BALL_CONF)
+        is_person = np.isin(detections.class_id, self.person_ids) & (detections.confidence >= cfg.PERSON_CONF)
+        is_ball = np.isin(detections.class_id, self.ball_ids) & (detections.confidence >= cfg.BALL_CONF)
         people = self.tracker.update_with_detections(detections[is_person])
         return people, detections[is_ball]
 

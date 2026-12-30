@@ -16,8 +16,8 @@ bundled YOLO model (`weights.pt`) to find players, goalkeepers, referees and the
 |---|---|---|
 | Active Play | In progress | Works end to end; scored on a synthetic clip and tested on real VEO footage. The current model (v4, fine-tuned on labeled match frames) finds more real balls and gets the referee right far more often, but the ball is still the weak spot (white boots and socks read as balls). Next: zoom-aware yard scale (Referee View already measures zoom per frame), and training frames from more matches and kit colours. |
 | Referee View | In progress | View cone, blocked areas, top-down map and call credibility (angle, proximity by third, line of sight) work on real VEO clips; incidents can be marked by hand at each whistle. Body orientation only (no head turn). The score is a starting point, not fitted to real decisions. Later, once the ball is found reliably: defensive pressure, and stoppages other than whistles. |
-| Stoppages | In progress | **Needs a settings change before it works with the current `weights.pt`** (see [Model](#model-weightspt)); finding whistle times is not affected. A stoppage is the referee's whistle for now. Whistle detection finds every clear whistle in the 21 project clips (Foul-42 has none); **the Acme Tornado 635 still needs testing**; rule-based categories work; labeling, cue extraction and a match-grouped baseline trainer are in place. Categories are still rule-based guesses, not a model trained on real matches. |
-| Model testing and training images | Working | `test_from_link.py` compares models on a stretch of a shared Hudl link, no account needed (VEO links not yet confirmed on a real one). `extract_frames.py` turns clips into training images; its `--prelabel` boxes get the wrong class names with the current `weights.pt` (see [Model](#model-weightspt)). |
+| Stoppages | In progress | A stoppage is the referee's whistle for now. Whistle detection finds every clear whistle in the 21 project clips (Foul-42 has none); **the Acme Tornado 635 still needs testing**; rule-based categories work; labeling, cue extraction and a match-grouped baseline trainer are in place. Categories are still rule-based guesses, not a model trained on real matches. |
+| Model testing and training images | Working | `test_from_link.py` compares models on a stretch of a shared Hudl or VEO link, no account needed. `extract_frames.py` turns clips into training images, with optional pre-labels from the model. |
 
 ## Repo layout
 
@@ -26,7 +26,7 @@ weights.pt              YOLO26m soccer fine-tune, v4 (Git LFS): 0 GoalKeeper, 1 
 requirements.txt        dependencies for all tools
 soccer_active_play/     Active Play package  (python -m soccer_active_play ...)
 referee_view/           Referee View package  (python -m referee_view ...)
-tests/                  checks for Referee View and whistle detection (python -m pytest tests)
+tests/                  checks for Referee View and whistle detection and class order (python -m pytest tests)
 tools/                  synthetic test clip generator and scorer for Active Play; test_from_link.py + fetch_clip.py (test models on a Hudl/VEO link); extract_frames.py (training images)
 stoppage_detection/     Stoppage scripts      (run from inside this folder)
 ```
@@ -50,13 +50,8 @@ Ultralytics **YOLO26m**, fine-tuned for soccer (v4, December 2026): classes `0 G
 trained at imgsz 1280 with ultralytics 8.4.55 (AGPL-3.0). It is an end-to-end (NMS-free) model, so ONNX exports have output `[1, 300, 6]`;
 both that and the classic `[1, 4+nc, N]` layout are handled by Active Play.
 
-**The class order changed with v4** (it was `0 ball, 1 goalkeeper, 2 player, 3 referee`). Active Play and Referee View read
-the class names from the model, so they are fine. Two places still assume the old order:
-
-- **Stoppages**: `stoppage_detection/config.py` has `PERSON_IDS = [1, 2, 3]` and `BALL_IDS = [0]`, so goalkeepers are taken
-  for the ball and balls for people. Set `PERSON_IDS = [0, 1, 2]` and `BALL_IDS = [3]` to use v4.
-- **`tools/extract_frames.py --prelabel`**: writes v4's class numbers next to the old class names in `data.yaml`. Change the
-  names there to `0 GoalKeeper, 1 Players, 2 Referee, 3 ball` before importing the labels.
+The class order changed with v4 (it was `0 ball, 1 goalkeeper, 2 player, 3 referee`). Every tool reads the class names from the
+weights file, so weights with either order work.
 
 ### Making training images from your own clips
 
@@ -504,13 +499,14 @@ Compares four approaches on identical splits: always guessing the most common la
 | `extract_cues.py` | Turns labeled clips into a feature table |
 | `cue_features.py` | The feature definitions (one row per whistle) |
 | `train_baseline.py` | Match-grouped evaluation of simple models vs. the rules |
+| `model_classes.py` | Reads which class ids are people and the ball from the model |
 | `config.py` | All tunable settings |
 
 ### Configuration (`config.py`)
 
 Things you will most likely need to change:
 
-- `PERSON_IDS`, `BALL_IDS`: class ids in **your** model (defaults: people `[1, 2, 3]`, ball `[0]`; the current `weights.pt` needs `[0, 1, 2]` and `[3]`).
+- `PERSON_IDS`, `BALL_IDS`: class ids for people and the ball. Leave at `None` to read them from the model's class names; set a list only for a model with unusual names.
 - `DETECT_IMGSZ`: full-frame inference size (default 1280).
 - `PERSON_CONF`, `BALL_CONF`: detection thresholds (the ball one is deliberately low).
 - `PIXELS_PER_METER`: calibrate for real speed and distance units.

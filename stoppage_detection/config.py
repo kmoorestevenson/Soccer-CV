@@ -5,9 +5,9 @@ from pathlib import Path
 
 # ------------------------------------------------------------------ the model
 WEIGHTS = str(Path(__file__).resolve().parent.parent / "weights.pt")  # bundled fine-tune at the repo root
-PERSON_IDS = [1, 2, 3]        # your model's class ids for people (players, goalkeeper, referee, ...)
-BALL_IDS = [0]                # your model's class id for the ball
-DETECT_IMGSZ = 1280           # inference size for the full frame (your weights were trained at 640)
+PERSON_IDS = None             # class ids for people; None = read from the model's class names (model_classes.py)
+BALL_IDS = None               # class ids for the ball; None = same. Set a list, e.g. [3], only for unusual names
+DETECT_IMGSZ = 1280           # inference size for the full frame (same as the bundled weights were trained at)
 
 # detection thresholds (the model runs at the lower of the two, then each class is filtered)
 PERSON_CONF = 0.25            # min confidence for people

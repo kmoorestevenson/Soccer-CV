@@ -12,11 +12,13 @@ import numpy as np
 import supervision as sv
 
 import config as cfg
+import model_classes
 
 
 class BallFinder:
     def __init__(self, model):
         self.model = model
+        self.ball_ids = model_classes.ball_ids(model)
         self.last_xy = None       # last accepted ball center (px)
         self.missing = 0          # consecutive frames without an accepted ball
 
@@ -58,11 +60,10 @@ class BallFinder:
         self.last_xy = np.array(xy)
 
     # ------------------------------------------------------------ fallback searches
-    @staticmethod
-    def _candidates(result, offset=(0, 0)):
+    def _candidates(self, result, offset=(0, 0)):
         """Ball detections from a YOLO result, shifted by offset into full-frame pixels."""
         det = sv.Detections.from_ultralytics(result)
-        det = det[np.isin(det.class_id, cfg.BALL_IDS) & (det.confidence >= cfg.BALL_CONF)]
+        det = det[np.isin(det.class_id, self.ball_ids) & (det.confidence >= cfg.BALL_CONF)]
         if len(det) > 0:
             det.xyxy = det.xyxy + np.array([offset[0], offset[1], offset[0], offset[1]], dtype=float)
         return det
