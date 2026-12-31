@@ -4,6 +4,7 @@
 
 Supported links
   Hudl  fan.hudl.com/...schedule?...&s=<id>...    the "share" link of a game on an organization's schedule
+        fan.hudl.com/.../watch?b=<id>&shared=true    a game's watch/share link
         vcloud.hudl.com/broadcast/embed/<broadcast id>
         any .m3u8 stream link
         Only free broadcasts work (no login, no pay-per-view).
@@ -15,6 +16,7 @@ pieces covering --start..--start+--duration are fetched (~20 MB per minute inste
 mp4 (~4 GB) that ffmpeg seeks into over HTTP. ffmpeg (on PATH) trims to the exact second.
 """
 import argparse
+import base64
 import gzip
 import json
 import os
@@ -64,8 +66,16 @@ def hudl_broadcast_id(url):
     if m:
         return m.group(1), ""
     q = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
-    if "b" in q and q["b"][0].isdigit():
-        return q["b"][0], ""
+    if "b" in q:  # watch link: b=<id> or b=base64("Broadcast<id>")
+        b = q["b"][0]
+        if not b.isdigit():
+            try:
+                b = base64.b64decode(b + "=" * (-len(b) % 4)).decode()
+            except ValueError:
+                pass
+        m = re.fullmatch(r"(?:Broadcast)?(\d+)", b)
+        if m:
+            return m.group(1), ""
     if "s" not in q:
         raise SystemExit("this Hudl link has no game in it (expected '...&s=<id>' from the game's Share button)")
     entry = q["s"][0]
