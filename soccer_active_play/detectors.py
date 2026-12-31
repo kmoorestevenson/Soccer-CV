@@ -324,12 +324,80 @@ class YoloOnnxDetector(_Base):
         return self._finish(per)
 
 
-def make_detector(weights, class_map=None, imgsz=None, conf=None, ball_tiles=False, device=None, ball_fallback_imgsz=640):
-    """Pick the backend from the file extension."""
+class CombinedDetector:
+    """People (players, goalkeepers, referees) from one model, the ball from a separate ball-only model.
+
+    The ball-only model ("weights (3).pt", Dec 2026) was trained in Roboflow on images stretched to a square, so by
+    default the whole frame is squashed to ball_imgsz x ball_imgsz (no letterbox) and the boxes are scaled back.
+    Fed the frame letterboxed instead, it finds far less on VEO footage. squash=False letterboxes as usual.
+    Balls on a player's upper body or on plain grass are dropped, as for the single-model detectors.
+    keep_people_ball: when the ball model finds nothing, fall back to the people model's own ball (off by default:
+    on an unseen Hudl game only ~30% of model 4's ball hits were real, against ~92% for the ball-only model).
+    """
+
+    def __init__(self, people, ball_weights, ball_imgsz=1280, ball_conf=0.25, squash=True, device=None,
+                 keep_people_ball=False):
+        try:
+            from ultralytics import YOLO
+        except ImportError as e:
+            raise SystemExit("loading a .pt needs ultralytics: pip install -U ultralytics") from e
+        self.people = people
+        self.has_referee = people.has_referee
+        self.ball_model = YOLO(ball_weights)
+        cmap = class_map_from_names(self.ball_model.names)
+        self.ball_ids = [c for c, lb in cmap.items() if lb == BALL]
+        if not self.ball_ids:
+            raise SystemExit(f"{ball_weights} has no ball class (names: {self.ball_model.names})")
+        self.ball_imgsz, self.ball_conf, self.squash = ball_imgsz, ball_conf, squash
+        self.device, self.keep_people_ball = device, keep_people_ball
+
+    def detect_balls(self, frame):
+        """Ball boxes (N,4) in frame pixels and their scores, before any filtering."""
+        h, w = frame.shape[:2]
+        S = self.ball_imgsz
+        img = cv2.resize(frame, (S, S), interpolation=cv2.INTER_LINEAR) if self.squash else frame
+        r = self.ball_model.predict(img, imgsz=S, conf=self.ball_conf, verbose=False, device=self.device)[0]
+        xyxy = r.boxes.xyxy.cpu().numpy().reshape(-1, 4)
+        sc = r.boxes.conf.cpu().numpy()
+        m = np.isin(r.boxes.cls.cpu().numpy().astype(int), self.ball_ids)
+        xyxy, sc = xyxy[m], sc[m]
+        if self.squash and len(xyxy):
+            xyxy = xyxy * [w / S, h / S, w / S, h / S]
+        return xyxy, sc
+
+    def detect(self, frame):
+        dets = self.people.detect(frame)
+        people = [d for d in dets if d.label in PERSON_LABELS]
+        own_balls = [d for d in dets if d.label == BALL]
+        boxes, scores = self.detect_balls(frame)
+        if len(boxes):
+            pb = np.array([d.box for d in people]).reshape(-1, 4)
+            keep = ~on_body_mask(boxes, pb) & ~grass_centre_mask(frame, boxes)
+            boxes, scores = boxes[keep], scores[keep]
+        balls = []
+        if len(boxes):
+            xywh = [[float(a), float(b), float(c - a), float(d - b)] for a, b, c, d in boxes]
+            for i in np.array(cv2.dnn.NMSBoxes(xywh, [float(s) for s in scores], self.ball_conf, 0.5)).reshape(-1):
+                balls.append(Det(np.asarray(boxes[i], float), float(scores[i]), BALL))
+        elif self.keep_people_ball:
+            balls = own_balls
+        return people + balls
+
+
+def make_detector(weights, class_map=None, imgsz=None, conf=None, ball_tiles=False, device=None, ball_fallback_imgsz=640,
+                  ball_weights=None, ball_imgsz=1280, ball_conf=0.25, ball_squash=True, keep_people_ball=False):
+    """Pick the backend from the file extension. With ball_weights, the ball comes from that ball-only model."""
+    if ball_weights:  # the people model's own ball passes are wasted work then, unless they are the fallback
+        if not keep_people_ball:
+            ball_tiles, ball_fallback_imgsz = False, 0
     if str(weights).lower().endswith(".onnx"):
-        return YoloOnnxDetector(weights, class_map, imgsz, conf, ball_tiles, ball_fallback_imgsz)
-    return UltralyticsDetector(weights, imgsz or 1280, conf, class_map, ball_tiles, device=device,
-                               ball_fallback_imgsz=ball_fallback_imgsz)
+        det = YoloOnnxDetector(weights, class_map, imgsz, conf, ball_tiles, ball_fallback_imgsz)
+    else:
+        det = UltralyticsDetector(weights, imgsz or 1280, conf, class_map, ball_tiles, device=device,
+                                  ball_fallback_imgsz=ball_fallback_imgsz)
+    if ball_weights:
+        return CombinedDetector(det, ball_weights, ball_imgsz, ball_conf, ball_squash, device, keep_people_ball)
+    return det
 
 
 class ColorBlobDetector(_Base):

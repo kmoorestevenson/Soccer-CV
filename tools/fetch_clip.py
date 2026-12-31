@@ -228,7 +228,8 @@ def fetch_ytdlp(url, start, duration, out_path, fmt=None):
 
 def cut_local(src, start, duration, out_path):
     cmd = ["ffmpeg", "-v", "error", "-y", "-ss", str(start), "-i", src, "-t", str(duration),
-           "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-an", str(out_path)]
+           "-map", "0:v:0", "-map", "0:a:0?",  # keep the sound: Referee View hears whistles
+           "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-c:a", "aac", str(out_path)]
     if subprocess.run(cmd).returncode != 0:
         raise SystemExit("ffmpeg could not cut the clip (is ffmpeg on PATH?)")
     return Path(src).stem
