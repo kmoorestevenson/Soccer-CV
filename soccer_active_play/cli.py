@@ -20,6 +20,15 @@ def _add_detector_args(p):
                         "Catches the large ball in zoomed-in shots")
     p.add_argument("--ball-tiles", action="store_true",
                    help="when both passes miss the ball, also retry on native-resolution tiles (slow)")
+    p.add_argument("--ball-weights", help="separate ball-only model (.pt): the ball comes from it, players, goalkeepers "
+                                          "and referees from --weights")
+    p.add_argument("--ball-imgsz", type=int, default=1280, help="ball-only model input size (default 1280)")
+    p.add_argument("--ball-model-conf", type=float, default=0.25, help="ball-only model confidence (default 0.25)")
+    p.add_argument("--no-ball-squash", action="store_true",
+                   help="letterbox the frame for the ball-only model instead of stretching it to a square "
+                        "(the Roboflow ball model was trained on stretched images, so squashing is the default)")
+    p.add_argument("--keep-people-ball", action="store_true",
+                   help="with --ball-weights: use the --weights model's ball when the ball-only model finds none")
     p.add_argument("--player-conf", type=float, default=0.35)
     p.add_argument("--ball-conf", type=float, default=0.10)
     p.add_argument("--device", help="e.g. 0, cuda:0, mps, cpu (ultralytics .pt only)")
@@ -48,7 +57,8 @@ def _detector(a):
         raise SystemExit("--weights model.pt|model.onnx is required for --detector yolo (or use --detector color)")
     conf = {"player": a.player_conf, "goalkeeper": a.player_conf, "referee": a.player_conf, "ball": a.ball_conf}
     return make_detector(a.weights, parse_class_map(a.class_map) if a.class_map else None, a.imgsz, conf,
-                         a.ball_tiles, a.device, a.ball_fallback_imgsz)
+                         a.ball_tiles, a.device, a.ball_fallback_imgsz, a.ball_weights, a.ball_imgsz,
+                         a.ball_model_conf, not a.no_ball_squash, a.keep_people_ball)
 
 
 def main(argv=None):

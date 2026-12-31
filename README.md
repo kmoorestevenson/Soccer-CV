@@ -92,6 +92,8 @@ python -m soccer_active_play export weights.pt --imgsz 1280
 #    tune: --imgsz 640|960|1280 (model trained at 1280), --ball-conf 0.10, --player-conf 0.35,
 #          --ball-fallback-imgsz 640 (second ball-only pass when the first finds none; 0 = off),
 #          --ball-tiles (extra native-res tile pass; slow, added little on real VEO footage)
+#    separate ball-only model: --ball-weights ball.pt takes the ball from that model and players,
+#          goalkeepers and referees from --weights (see "Two models" below). Works for Referee View too.
 #    no weights yet (clean footage / testing only):  --detector color
 
 # 2. render at any radius (fast - no re-detection)
@@ -109,6 +111,25 @@ python -m soccer_active_play run match.mp4 --weights weights.pt --radius 5
 ```
 
 Run from the repo root. Needs opencv-python, numpy, scipy, and ultralytics (for `.pt`) or onnxruntime (for `.onnx`); ffmpeg is optional (H.264 output).
+
+### Two models: ball from a ball-only model
+
+`--ball-weights` (Active Play `analyze`/`run`, Referee View `analyze`/`run`, `tools/test_from_link.py`) runs a
+second, ball-only model on every frame. Its balls replace the main model's; people still come from `--weights`.
+
+```bash
+python -m soccer_active_play run match.mp4 --weights weights.pt --ball-weights ball.pt -o match_active.mp4
+python -m referee_view run match.mp4 --weights weights.pt --ball-weights ball.pt -o match_view.mp4
+python tools/test_from_link.py "<link>" --start 34:00 --duration 20 --weights weights.pt --ball-weights ball.pt
+```
+
+- The ball-only model from Roboflow was trained on images **stretched** to a square, so the frame is squashed to
+  `--ball-imgsz` (default 1280) x 1280 before it goes in, and the boxes are scaled back. `--no-ball-squash`
+  letterboxes instead (much worse for that model on VEO footage).
+- `--ball-model-conf` (default 0.25): that model's hits are nearly all real at 0.25.
+- The main model's own ball passes are switched off, unless `--keep-people-ball` asks to use its ball when the
+  ball-only model finds none.
+- Cost: one more full-frame pass, about +0.6 s/frame on 4 CPU cores.
 
 ### How it handles the panning camera
 

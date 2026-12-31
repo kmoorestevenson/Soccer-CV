@@ -79,6 +79,8 @@ def main():
     ap.add_argument("--duration", type=float, default=60, help="seconds to test (default 60)")
     ap.add_argument("--out", type=Path, help="output folder (default link_tests/<match-id>)")
     ap.add_argument("--format", help="yt-dlp format override (see: yt-dlp -F <link>)")
+    ap.add_argument("--ball-weights", help="ball-only model: also test each --weights with its ball taken from this "
+                                           "model (squashed to a square, as it was trained)")
     ap.add_argument("--imgsz", type=int, default=1280)
     ap.add_argument("--device", help="e.g. 0, cuda:0, mps, cpu")
     ap.add_argument("--hfov", type=float, default=70.0)
@@ -100,14 +102,15 @@ def main():
         raise SystemExit("download finished but no clip was written")
 
     rows = []
-    for w in a.weights:
-        name = Path(w).stem
+    runs = [(w, None) for w in a.weights] + [(w, a.ball_weights) for w in a.weights if a.ball_weights]
+    for w, bw in runs:
+        name = Path(w).stem + (f"+{Path(bw).stem}" if bw else "")
         det = make_detector(w, imgsz=a.imgsz, conf={"player": 0.35, "goalkeeper": 0.35, "referee": 0.35,
-                                                    "ball": 0.10}, device=a.device)
+                                                    "ball": 0.10}, device=a.device, ball_weights=bw)
         ana = out / f"{name}.analysis.json.gz"
         t0 = time.time()
         _, frames = pipeline.analyze(str(clip), det, str(ana), a.hfov)
-        row = {"weights": w, **summarize(frames, time.time() - t0)}
+        row = {"run": name, "weights": w + (f" + ball {bw}" if bw else ""), **summarize(frames, time.time() - t0)}
         if not a.no_render:
             vid = out / f"{name}.active.mp4"
             pipeline.render(str(clip), str(ana), str(vid), ActivePlayConfig(a.radius), timeline=True)
@@ -119,11 +122,11 @@ def main():
         w.writeheader()
         w.writerows(rows)
 
-    cols = [c for c in rows[0] if c not in ("weights", "video")]
+    cols = [c for c in rows[0] if c not in ("run", "weights", "video")]
     print(f"\n{title or a.source}  [{a.start} + {a.duration:g} s]")
-    print(f"{'weights':<28}" + "".join(f"{c:>15}" for c in cols))
+    print(f"{'run':<28}" + "".join(f"{c:>15}" for c in cols))
     for r in rows:
-        print(f"{Path(r['weights']).name:<28}" + "".join(f"{r[c]:>15}" for c in cols))
+        print(f"{r['run']:<28}" + "".join(f"{r[c]:>15}" for c in cols))
     print(f"\nsummary -> {out / 'summary.csv'}")
 
 

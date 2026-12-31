@@ -3,3 +3,4 @@ __pycache__/
 .venv/
 venv/
 link_tests/
+yolo26*-pose.pt

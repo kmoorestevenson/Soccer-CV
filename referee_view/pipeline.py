@@ -353,7 +353,12 @@ def whistle_times(video):
     if folder not in sys.path:
         sys.path.append(folder)
     from whistle_timestamps import detect_whistles, extract_audio
-    return [e["start"] for e in detect_whistles(extract_audio(video, 16000), 16000)]
+    try:
+        audio = extract_audio(video, 16000)
+    except SystemExit as e:  # no audio track (some Hudl streams): carry on without whistles
+        print(f"no whistles: {str(e).splitlines()[0]}")
+        return []
+    return [e["start"] for e in detect_whistles(audio, 16000)]
 
 
 def find_events(video, meta, frames, lag=WHISTLE_LAG_S):
